@@ -1210,7 +1210,7 @@ function hasCliPromptAtEnd(buffer: string): {
   }
 
   // Standard ZTE/Huawei prompt: `ZXAN#`, `ZXAN>`, `ZXAN(config)#`, `ZXAN(config-if)#`, `ZXAN(gpon-onu-mng)#`
-  const promptRegex = /^[A-Za-z0-9_.\-]+(?:\(([^\r\n()]{1,48})\))?([>#])\s*$/;
+  const promptRegex = /^[A-Za-z0-9_.\-:\/]+(?:\(([^\r\n()]{1,48})\))?([>#])\s*$/;
   const match = lastLine.match(promptRegex);
   if (!match) {
     return { isPrompt: false, isUserMode: false, mode: '' };
@@ -1223,8 +1223,12 @@ function hasCliPromptAtEnd(buffer: string): {
 }
 
 // ============================================================================
-// PER-OLT TELNET SESSION MUTEX, COOLDOWN & LOCKOUT CIRCUIT BREAKER
-// Prevents ZTE C300/C320 VTY `max-session` exhaustion and username lockouts!
+// PERSISTENT SINGLE-SESSION TELNET POOL PER OLT (ANTI MAX-SESSION & ANTI LOCKOUT)
+// Maintains AT MOST 1 authenticated VTY session per OLT (`host:port`) and reuses
+// it across all polls & commands instead of repeatedly logging in/out every 30s.
+// Automatically logs out cleanly (`end` + `exit`) after 90s idle or on shutdown.
+// Trips an immediate 1-strike 10-minute background pause on ANY login failure so
+// ZTE C300/C320 `max-login-fail` / `max-session` can NEVER lock the username!
 // ============================================================================
 const telnetHostQueue = new Map<string, Promise<void>>();
 const telnetHostActive = new Set<string>();
@@ -1233,9 +1237,9 @@ const telnetHostAuthBackoff = new Map<
   string,
   { untilMs: number; reason: string }
 >();
-const TELNET_MIN_COOLDOWN_MS = 2500;
-const TELNET_AUTH_BACKOFF_MS = 5 * 60 * 1000; // 5 minutes backoff if locked / max-session / auth failed
-const telnetConsecutiveLoginFailures = new Map<string, number>();
+const TELNET_MIN_COOLDOWN_MS = 4000; // 4s gap after a closed VTY so ZTE AAA always decrements session count
+const TELNET_IDLE_LOGOUT_MS = 90_000; // Auto-logout cleanly after 90s idle so manual PuTTY/SSH always has VTY slots
+const TELNET_AUTH_BACKOFF_MS = 10 * 60 * 1000; // 10-minute backoff on ANY 1st login rejection/lockout
 
 const TELNET_LOCKOUT_OR_MAX_SESSION_RE =
   /(user\s+.*lock(?:ed)?|account\s+.*lock(?:ed)?|is\s+locked|too\s+many\s+(?:users|sessions|connections)|max(?:imum)?[\s_-]*(?:number\s+of\s+)?(?:session|user|vty|login)|exceed(?:ed)?\s+.*(?:session|user|limit|max)|reach(?:ed|es)?\s+.*(?:max|limit|upper)|upper\s+limit|no\s+free\s+vty|all\s+vty.*busy|vty\s+.*(?:full|busy|exhausted)|connection\s+limit|session\s+limit|try\s+again\s+later|blocked)/i;
@@ -1246,25 +1250,17 @@ function getTelnetHostKey(host: string, port: number): string {
   return `${String(host || '').trim().toLowerCase()}:${Number(port) || 23}`;
 }
 
+function getTelnetCredSignature(
+  username?: string,
+  password?: string,
+  enablePassword?: string
+): string {
+  return `${username || ''}\0${password || ''}\0${enablePassword || ''}`;
+}
+
 function clearTelnetAuthBackoff(host: string, port: number) {
   const hostKey = getTelnetHostKey(host, port);
   telnetHostAuthBackoff.delete(hostKey);
-  telnetConsecutiveLoginFailures.delete(hostKey);
-}
-
-function recordTelnetLoginFailureAndMaybeBackoff(
-  host: string,
-  port: number,
-  reason: string
-): boolean {
-  const hostKey = getTelnetHostKey(host, port);
-  const nextCount = (telnetConsecutiveLoginFailures.get(hostKey) || 0) + 1;
-  telnetConsecutiveLoginFailures.set(hostKey, nextCount);
-  if (nextCount >= 2) {
-    tripTelnetAuthBackoff(host, port, reason);
-    return true;
-  }
-  return false;
 }
 
 function tripTelnetAuthBackoff(host: string, port: number, reason: string) {
@@ -1274,8 +1270,974 @@ function tripTelnetAuthBackoff(host: string, port: number, reason: string) {
     reason,
   });
   console.warn(
-    `[OLT Telnet Guard] Tripped 5-min background backoff for ${hostKey}: ${reason}`
+    `[OLT Telnet Guard] Tripped 10-min background pause for ${hostKey}: ${reason}`
   );
+}
+
+type PooledBatchResult = {
+  ok: boolean;
+  reachable: boolean;
+  authLocked?: boolean;
+  staleReusedSocket?: boolean;
+  output: string;
+  commandsExecuted: string[];
+  durationMs: number;
+  error?: string;
+};
+
+type PooledStage =
+  | 'CONNECTING'
+  | 'WAIT_USER'
+  | 'WAIT_PASS'
+  | 'WAIT_ENABLE_PASS'
+  | 'WAIT_PROMPT'
+  | 'INIT_TERMINAL'
+  | 'READY'
+  | 'EXEC_CMDS'
+  | 'LOGGING_OUT'
+  | 'CLOSED';
+
+class PooledOltTelnetSession {
+  public readonly host: string;
+  public readonly port: number;
+  public readonly hostKey: string;
+  public readonly credSignature: string;
+  private readonly username: string;
+  private readonly password: string;
+  private readonly enablePassword: string;
+
+  private socket: net.Socket;
+  private stage: PooledStage = 'CONNECTING';
+  private tcpConnected = false;
+  private stepBuffer = '';
+  private currentPromptMode = '';
+  private inConfigTerminal = false;
+  private logoutExitAttempts = 0;
+
+  private idleLogoutTimer: NodeJS.Timeout | null = null;
+  private connectTimer: NodeJS.Timeout | null = null;
+  private wakeTimer: NodeJS.Timeout | null = null;
+  private loginTimer: NodeJS.Timeout | null = null;
+  private stepTimer: NodeJS.Timeout | null = null;
+  private promptDebounceTimer: NodeJS.Timeout | null = null;
+  private batchTimeoutTimer: NodeJS.Timeout | null = null;
+  private logoutTimer: NodeJS.Timeout | null = null;
+
+  private connectResolve: ((res: { ok: boolean; reachable: boolean; authLocked?: boolean; error?: string; output: string }) => void) | null = null;
+  private loginOutput = '';
+
+  // Active command batch state
+  private batchResolve: ((res: PooledBatchResult) => void) | null = null;
+  private batchStartTime = 0;
+  private batchNormalizedCmds: string[] = [];
+  private batchQueue: string[] = [];
+  private batchCmdIndex = 0;
+  private batchCurrentCmd = '';
+  private batchWaitingForPrompt = false;
+  private batchSawOnuRegistration = false;
+  private batchAutoReConfigCount = 0;
+  private batchOutput = '';
+  private batchReceivedAnyData = false;
+  private batchWasReused = false;
+
+  private closeWaiters: Array<() => void> = [];
+
+  constructor(params: {
+    host: string;
+    port: number;
+    username?: string;
+    password?: string;
+    enablePassword?: string;
+  }) {
+    this.host = params.host;
+    this.port = Number(params.port) || 23;
+    this.hostKey = getTelnetHostKey(this.host, this.port);
+    this.username = params.username || 'zte';
+    this.password = params.password || '';
+    this.enablePassword = params.enablePassword || params.password || 'zxr10';
+    this.credSignature = getTelnetCredSignature(
+      params.username,
+      params.password,
+      params.enablePassword
+    );
+    this.socket = new net.Socket();
+    this.socket.setKeepAlive(true, 20_000);
+    this.bindSocketEvents();
+  }
+
+  public isAliveAndReady(): boolean {
+    return (
+      this.stage === 'READY' &&
+      this.tcpConnected &&
+      !this.socket.destroyed &&
+      this.socket.writable
+    );
+  }
+
+  public isClosed(): boolean {
+    return this.stage === 'CLOSED' || this.socket.destroyed;
+  }
+
+  private clearIdleTimer() {
+    if (this.idleLogoutTimer) {
+      clearTimeout(this.idleLogoutTimer);
+      this.idleLogoutTimer = null;
+    }
+  }
+
+  private armIdleTimer() {
+    this.clearIdleTimer();
+    if (this.stage !== 'READY') return;
+    this.idleLogoutTimer = setTimeout(() => {
+      if (this.stage === 'READY' && !telnetHostActive.has(this.hostKey)) {
+        void this.gracefulClose('idle-timeout');
+      }
+    }, TELNET_IDLE_LOGOUT_MS);
+  }
+
+  private clearAllTimers() {
+    this.clearIdleTimer();
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.wakeTimer) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = null;
+    }
+    if (this.loginTimer) {
+      clearTimeout(this.loginTimer);
+      this.loginTimer = null;
+    }
+    if (this.stepTimer) {
+      clearTimeout(this.stepTimer);
+      this.stepTimer = null;
+    }
+    if (this.promptDebounceTimer) {
+      clearTimeout(this.promptDebounceTimer);
+      this.promptDebounceTimer = null;
+    }
+    if (this.batchTimeoutTimer) {
+      clearTimeout(this.batchTimeoutTimer);
+      this.batchTimeoutTimer = null;
+    }
+    if (this.logoutTimer) {
+      clearTimeout(this.logoutTimer);
+      this.logoutTimer = null;
+    }
+  }
+
+  private clearBatchTimers() {
+    if (this.stepTimer) {
+      clearTimeout(this.stepTimer);
+      this.stepTimer = null;
+    }
+    if (this.promptDebounceTimer) {
+      clearTimeout(this.promptDebounceTimer);
+      this.promptDebounceTimer = null;
+    }
+    if (this.batchTimeoutTimer) {
+      clearTimeout(this.batchTimeoutTimer);
+      this.batchTimeoutTimer = null;
+    }
+  }
+
+  private settleConnect(res: {
+    ok: boolean;
+    reachable: boolean;
+    authLocked?: boolean;
+    error?: string;
+    output: string;
+  }) {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.wakeTimer) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = null;
+    }
+    if (this.loginTimer) {
+      clearTimeout(this.loginTimer);
+      this.loginTimer = null;
+    }
+    const fn = this.connectResolve;
+    this.connectResolve = null;
+    if (fn) fn(res);
+  }
+
+  private settleBatch(res: PooledBatchResult) {
+    this.clearBatchTimers();
+    const fn = this.batchResolve;
+    this.batchResolve = null;
+    if (fn) fn(res);
+  }
+
+  private finalizeClosed() {
+    if (this.stage === 'CLOSED') return;
+    const prevStage = this.stage;
+    this.stage = 'CLOSED';
+    this.clearAllTimers();
+
+    if (telnetSessionPool.get(this.hostKey) === this) {
+      telnetSessionPool.delete(this.hostKey);
+    }
+    telnetHostLastClosedAt.set(this.hostKey, Date.now());
+
+    try {
+      if (!this.socket.destroyed) {
+        this.socket.end();
+        setTimeout(() => {
+          try {
+            if (!this.socket.destroyed) this.socket.destroy();
+          } catch {
+            // ignore
+          }
+        }, 120);
+      }
+    } catch {
+      try {
+        this.socket.destroy();
+      } catch {
+        // ignore
+      }
+    }
+
+    // Settle any pending login promise
+    if (this.connectResolve) {
+      const combined = this.loginOutput;
+      const isLockedOrAuth =
+        TELNET_LOCKOUT_OR_MAX_SESSION_RE.test(combined) ||
+        TELNET_AUTH_FAIL_RE.test(combined);
+      const isLoginPhase =
+        this.tcpConnected &&
+        (prevStage === 'WAIT_USER' ||
+          prevStage === 'WAIT_PASS' ||
+          prevStage === 'WAIT_PROMPT' ||
+          prevStage === 'WAIT_ENABLE_PASS');
+
+      if (isLockedOrAuth || isLoginPhase) {
+        const msg = isLockedOrAuth
+          ? 'OLT menolak login (max-session penuh / user terkunci / auth gagal). Background polling dijeda 10 menit.'
+          : 'OLT menutup sesi saat login (kemungkinan max-session penuh atau user terkunci). Background polling dijeda 10 menit.';
+        tripTelnetAuthBackoff(this.host, this.port, msg);
+        this.settleConnect({
+          ok: false,
+          reachable: true,
+          authLocked: true,
+          error: msg,
+          output: cleanZteCliText(combined),
+        });
+      } else {
+        this.settleConnect({
+          ok: false,
+          reachable: false,
+          error: `Koneksi Telnet ke ${this.host}:${this.port} terputus sebelum login selesai.`,
+          output: cleanZteCliText(combined),
+        });
+      }
+    }
+
+    // Settle any pending command batch
+    if (this.batchResolve) {
+      if (this.batchOutput.trim().length > 0 && prevStage === 'EXEC_CMDS') {
+        this.settleBatch({
+          ok: true,
+          reachable: true,
+          output: cleanZteCliText(this.batchOutput),
+          commandsExecuted: this.batchNormalizedCmds,
+          durationMs: Date.now() - this.batchStartTime,
+        });
+      } else {
+        this.settleBatch({
+          ok: false,
+          reachable: this.batchWasReused,
+          staleReusedSocket: this.batchWasReused && !this.batchReceivedAnyData,
+          output: cleanZteCliText(this.batchOutput),
+          commandsExecuted: this.batchNormalizedCmds,
+          durationMs: Date.now() - this.batchStartTime,
+          error: 'Sesi Telnet OLT tertutup saat menjalankan perintah.',
+        });
+      }
+    }
+
+    const waiters = this.closeWaiters.splice(0);
+    for (const w of waiters) w();
+  }
+
+  public gracefulClose(reason = 'manual'): Promise<void> {
+    if (this.stage === 'CLOSED' || this.socket.destroyed) {
+      this.finalizeClosed();
+      return Promise.resolve();
+    }
+    if (this.stage === 'LOGGING_OUT') {
+      return new Promise((resolve) => this.closeWaiters.push(resolve));
+    }
+
+    const shouldSendExit =
+      this.tcpConnected &&
+      this.socket.writable &&
+      this.stage !== 'CONNECTING' &&
+      this.stage !== 'WAIT_USER' &&
+      this.stage !== 'WAIT_PASS';
+
+    if (!shouldSendExit) {
+      this.finalizeClosed();
+      return Promise.resolve();
+    }
+
+    this.stage = 'LOGGING_OUT';
+    this.clearIdleTimer();
+    this.clearBatchTimers();
+    this.stepBuffer = '';
+    this.logoutExitAttempts = 1;
+
+    return new Promise((resolve) => {
+      this.closeWaiters.push(resolve);
+      try {
+        if (reason === 'timeout' || reason === 'error') {
+          this.socket.write('\x03');
+        }
+        if (this.inConfigTerminal || this.currentPromptMode !== '') {
+          this.socket.write('end\r\n');
+          setTimeout(() => {
+            if (this.stage === 'LOGGING_OUT' && !this.socket.destroyed && this.socket.writable) {
+              try {
+                this.socket.write('exit\r\n');
+              } catch {
+                // ignore
+              }
+            }
+          }, 220);
+        } else {
+          this.socket.write('exit\r\n');
+        }
+      } catch {
+        this.finalizeClosed();
+        return;
+      }
+
+      // Wait up to 2500ms for ZTE OLT to cleanly close the VTY via TCP FIN
+      this.logoutTimer = setTimeout(() => {
+        this.finalizeClosed();
+      }, 2500);
+    });
+  }
+
+  public connectAndAuthenticate(): Promise<{
+    ok: boolean;
+    reachable: boolean;
+    authLocked?: boolean;
+    error?: string;
+    output: string;
+  }> {
+    return new Promise((resolve) => {
+      this.connectResolve = resolve;
+      this.stage = 'WAIT_USER';
+      this.loginOutput = '';
+      this.stepBuffer = '';
+
+      this.connectTimer = setTimeout(() => {
+        if (!this.tcpConnected && this.stage !== 'CLOSED') {
+          this.settleConnect({
+            ok: false,
+            reachable: false,
+            error: `TCP connect timed out to ${this.host}:${this.port} (4500ms)`,
+            output: '',
+          });
+          this.finalizeClosed();
+        }
+      }, 4500);
+
+      this.loginTimer = setTimeout(() => {
+        if (this.connectResolve && this.stage !== 'CLOSED') {
+          const msg = `Telnet login timed out on ${this.host}:${this.port} (15000ms)`;
+          if (this.tcpConnected) {
+            tripTelnetAuthBackoff(this.host, this.port, msg);
+          }
+          this.settleConnect({
+            ok: false,
+            reachable: this.tcpConnected,
+            authLocked: this.tcpConnected,
+            error: msg,
+            output: cleanZteCliText(this.loginOutput),
+          });
+          void this.gracefulClose('timeout');
+        }
+      }, 15000);
+
+      try {
+        this.socket.connect(this.port, this.host, () => {
+          this.tcpConnected = true;
+          if (this.connectTimer) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = null;
+          }
+          this.wakeTimer = setTimeout(() => {
+            if (
+              this.stage === 'WAIT_USER' &&
+              this.stepBuffer.trim().length === 0 &&
+              !this.socket.destroyed
+            ) {
+              try {
+                this.socket.write('\r\n');
+              } catch {
+                // ignore
+              }
+            }
+          }, 3000);
+        });
+      } catch (err) {
+        this.settleConnect({
+          ok: false,
+          reachable: false,
+          error: (err as Error).message,
+          output: '',
+        });
+        this.finalizeClosed();
+      }
+    });
+  }
+
+  public executeBatch(
+    normalizedCmds: string[],
+    timeoutMs: number,
+    wasReused: boolean
+  ): Promise<PooledBatchResult> {
+    return new Promise((resolve) => {
+      if (!this.isAliveAndReady()) {
+        resolve({
+          ok: false,
+          reachable: false,
+          staleReusedSocket: wasReused,
+          output: '',
+          commandsExecuted: normalizedCmds,
+          durationMs: 0,
+          error: 'Pooled Telnet session is not ready.',
+        });
+        return;
+      }
+
+      this.clearIdleTimer();
+      this.stage = 'EXEC_CMDS';
+      this.batchResolve = resolve;
+      this.batchStartTime = Date.now();
+      this.batchNormalizedCmds = normalizedCmds;
+      // Filter out bare top-level `exit` at root prompt so callers never accidentally kill our persistent session
+      this.batchQueue = [...normalizedCmds];
+      this.batchCmdIndex = 0;
+      this.batchCurrentCmd = '';
+      this.batchWaitingForPrompt = false;
+      this.batchSawOnuRegistration = false;
+      this.batchAutoReConfigCount = 0;
+      this.batchOutput = '';
+      this.batchReceivedAnyData = false;
+      this.batchWasReused = wasReused;
+      this.stepBuffer = '';
+      this.inConfigTerminal = false;
+
+      this.batchTimeoutTimer = setTimeout(() => {
+        if (this.stage === 'EXEC_CMDS' && this.batchResolve) {
+          const partial = this.batchOutput;
+          const hasUsefulOutput = partial.trim().length > 0;
+          this.settleBatch({
+            ok: hasUsefulOutput,
+            reachable: true,
+            output: cleanZteCliText(partial),
+            commandsExecuted: this.batchNormalizedCmds,
+            durationMs: Date.now() - this.batchStartTime,
+            error: hasUsefulOutput
+              ? undefined
+              : `Command batch timed out on ${this.host}:${this.port} (${timeoutMs}ms)`,
+          });
+          // Cleanly log out a stalled session so it never leaves a zombie VTY
+          void this.gracefulClose('timeout');
+        }
+      }, timeoutMs);
+
+      this.sendNextCommand();
+    });
+  }
+
+  private armCommandWatchdog(cmd: string) {
+    if (this.stepTimer) {
+      clearTimeout(this.stepTimer);
+      this.stepTimer = null;
+    }
+    const trimmed = cmd.trim();
+    const isFullRunCfg = /^show\s+running-config\s*$/i.test(trimmed);
+    const isSlowCmd =
+      /^(write|wr|show\s+running-config|show\s+interface|show\s+onu|show\s+gpon|show\s+pon|show\s+card|reset-card|no\s+onu\s+\d+|onu\s+\d+\s+type)/i.test(
+        trimmed
+      );
+    const idleLimitMs = isFullRunCfg ? 25000 : isSlowCmd ? 12000 : 2500;
+    this.stepTimer = setTimeout(() => {
+      if (this.batchWaitingForPrompt && this.stage === 'EXEC_CMDS') {
+        this.batchWaitingForPrompt = false;
+        this.sendNextCommand();
+      }
+    }, idleLimitMs);
+  }
+
+  private finishBatchSuccess() {
+    this.clearBatchTimers();
+    this.stage = 'READY';
+    const out = this.batchOutput;
+    const cmds = this.batchNormalizedCmds;
+    const dur = Date.now() - this.batchStartTime;
+    this.settleBatch({
+      ok: true,
+      reachable: true,
+      output: cleanZteCliText(out),
+      commandsExecuted: cmds,
+      durationMs: dur,
+    });
+    this.armIdleTimer();
+  }
+
+  private sendNextCommand() {
+    if (this.stage !== 'EXEC_CMDS' || this.socket.destroyed) return;
+    if (this.stepTimer) {
+      clearTimeout(this.stepTimer);
+      this.stepTimer = null;
+    }
+    if (this.promptDebounceTimer) {
+      clearTimeout(this.promptDebounceTimer);
+      this.promptDebounceTimer = null;
+    }
+
+    if (this.batchCmdIndex >= this.batchQueue.length) {
+      // Ensure we always return to root EXEC (`ZXAN#`) before leaving the pooled session READY
+      if (this.inConfigTerminal || this.currentPromptMode !== '') {
+        this.inConfigTerminal = false;
+        this.batchCurrentCmd = 'end';
+        this.stepBuffer = '';
+        this.batchWaitingForPrompt = true;
+        try {
+          this.socket.write('end\r\n');
+          this.armCommandWatchdog('end');
+        } catch {
+          this.finishBatchSuccess();
+        }
+        return;
+      }
+      this.finishBatchSuccess();
+      return;
+    }
+
+    const prevCmd = this.batchCurrentCmd;
+    let nextCmd = '';
+    while (this.batchCmdIndex < this.batchQueue.length) {
+      const candidate = this.batchQueue[this.batchCmdIndex++];
+      // Never send bare `exit` when already at root EXEC prompt (`ZXAN#`) — that would log out the pooled VTY!
+      if (/^exit$/i.test(candidate) && this.currentPromptMode === '' && !this.inConfigTerminal) {
+        continue;
+      }
+      // Guard: if OLT is ALREADY at ZXAN(config)# and more config lines remain before `end`/`write`,
+      // skip `exit` so a failed sub-block never drops out of configure terminal
+      if (
+        /^exit$/i.test(candidate) &&
+        this.currentPromptMode === 'config' &&
+        this.inConfigTerminal
+      ) {
+        const remaining = this.batchQueue.slice(this.batchCmdIndex);
+        const hasMoreConfigAfterExit = remaining.some(
+          (c) => !/^(end|write|wr|exit)$/i.test(c.trim())
+        );
+        if (hasMoreConfigAfterExit) {
+          continue;
+        }
+      }
+      nextCmd = candidate;
+      break;
+    }
+
+    if (!nextCmd) {
+      this.sendNextCommand();
+      return;
+    }
+
+    if (
+      this.inConfigTerminal &&
+      this.currentPromptMode === '' &&
+      this.batchAutoReConfigCount < 3 &&
+      !/^(configure\s+terminal|conf\s+t|end|write|wr|exit|terminal\s+|show\s+)/i.test(
+        nextCmd
+      )
+    ) {
+      this.batchAutoReConfigCount++;
+      this.batchCmdIndex--;
+      nextCmd = 'configure terminal';
+    }
+
+    this.batchCurrentCmd = nextCmd;
+    if (/^(configure\s+terminal|conf\s+t)$/i.test(this.batchCurrentCmd)) {
+      this.inConfigTerminal = true;
+    } else if (/^end$/i.test(this.batchCurrentCmd)) {
+      this.inConfigTerminal = false;
+    }
+    if (/^onu\s+\d+\s+type\s+/i.test(this.batchCurrentCmd)) {
+      this.batchSawOnuRegistration = true;
+    }
+
+    const writeNow = () => {
+      if (this.stage !== 'EXEC_CMDS' || this.socket.destroyed) return;
+      this.stepBuffer = '';
+      this.batchWaitingForPrompt = true;
+      try {
+        this.socket.write(this.batchCurrentCmd + '\r\n');
+        this.armCommandWatchdog(this.batchCurrentCmd);
+      } catch {
+        this.finalizeClosed();
+      }
+    };
+
+    if (
+      /^no\s+onu\s+\d+/i.test(prevCmd) &&
+      /^onu\s+\d+\s+type\s+/i.test(this.batchCurrentCmd)
+    ) {
+      setTimeout(writeNow, 800);
+      return;
+    }
+
+    if (
+      this.batchSawOnuRegistration &&
+      /^pon-onu-mng\s+/i.test(this.batchCurrentCmd)
+    ) {
+      this.batchSawOnuRegistration = false;
+      setTimeout(writeNow, 1200);
+      return;
+    }
+
+    writeNow();
+  }
+
+  private bindSocketEvents() {
+    this.socket.on('data', (rawChunk: Buffer) => {
+      const text = handleTelnetIacAndExtractText(this.socket, rawChunk);
+      if (!text) return;
+
+      if (this.stage === 'LOGGING_OUT') {
+        this.stepBuffer += text;
+        if (/save.*(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\))/i.test(this.stepBuffer)) {
+          this.stepBuffer = '';
+          try {
+            this.socket.write('no\r\n');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (/(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\)|confirm)/i.test(this.stepBuffer)) {
+          this.stepBuffer = '';
+          try {
+            this.socket.write('yes\r\n');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const promptCheck = hasCliPromptAtEnd(this.stepBuffer);
+        if (promptCheck.isPrompt && this.logoutExitAttempts < 4) {
+          this.logoutExitAttempts++;
+          this.stepBuffer = '';
+          try {
+            this.socket.write(promptCheck.mode ? 'end\r\n' : 'exit\r\n');
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      if (this.stage === 'READY') {
+        // Ignore unsolicited OLT syslog/trap lines while idle; detect if OLT forced logout
+        if (/(username|login|user\s*name)\s*:/i.test(text)) {
+          this.finalizeClosed();
+        }
+        return;
+      }
+
+      // Login phases
+      if (
+        this.stage === 'WAIT_USER' ||
+        this.stage === 'WAIT_PASS' ||
+        this.stage === 'WAIT_PROMPT' ||
+        this.stage === 'WAIT_ENABLE_PASS' ||
+        this.stage === 'INIT_TERMINAL'
+      ) {
+        this.loginOutput += text;
+        this.stepBuffer += text;
+
+        if (this.stage !== 'INIT_TERMINAL') {
+          if (TELNET_LOCKOUT_OR_MAX_SESSION_RE.test(this.stepBuffer)) {
+            const msg =
+              'OLT Telnet ditolak: Username terkunci atau max-session VTY penuh. Background polling dijeda 10 menit.';
+            tripTelnetAuthBackoff(this.host, this.port, msg);
+            this.settleConnect({
+              ok: false,
+              reachable: true,
+              authLocked: true,
+              error: msg,
+              output: cleanZteCliText(this.loginOutput),
+            });
+            this.finalizeClosed();
+            return;
+          }
+          if (TELNET_AUTH_FAIL_RE.test(this.stepBuffer)) {
+            const msg =
+              'OLT Telnet authentication failed (username/password ditolak). Background polling dijeda 10 menit agar user tidak ter-lock.';
+            tripTelnetAuthBackoff(this.host, this.port, msg);
+            this.settleConnect({
+              ok: false,
+              reachable: true,
+              authLocked: true,
+              error: msg,
+              output: cleanZteCliText(this.loginOutput),
+            });
+            this.finalizeClosed();
+            return;
+          }
+        }
+
+        const enterInitTerminal = (promptMode: string) => {
+          clearTelnetAuthBackoff(this.host, this.port);
+          this.currentPromptMode = promptMode;
+          this.stepBuffer = '';
+          this.stage = 'INIT_TERMINAL';
+          try {
+            this.socket.write('terminal length 0\r\n');
+          } catch {
+            this.finalizeClosed();
+            return;
+          }
+          // Fallback: if terminal length 0 completes without re-prompting within 1500ms, mark READY anyway
+          if (this.stepTimer) clearTimeout(this.stepTimer);
+          this.stepTimer = setTimeout(() => {
+            if (this.stage === 'INIT_TERMINAL') {
+              this.stage = 'READY';
+              this.stepBuffer = '';
+              this.settleConnect({
+                ok: true,
+                reachable: true,
+                output: cleanZteCliText(this.loginOutput),
+              });
+            }
+          }, 1500);
+        };
+
+        if (this.stage === 'INIT_TERMINAL') {
+          const promptCheck = hasCliPromptAtEnd(this.stepBuffer);
+          if (promptCheck.isPrompt) {
+            if (this.stepTimer) {
+              clearTimeout(this.stepTimer);
+              this.stepTimer = null;
+            }
+            this.currentPromptMode = promptCheck.mode;
+            this.stage = 'READY';
+            this.stepBuffer = '';
+            this.settleConnect({
+              ok: true,
+              reachable: true,
+              output: cleanZteCliText(this.loginOutput),
+            });
+          }
+          return;
+        }
+
+        if (this.stage === 'WAIT_USER') {
+          if (/(username|login|user\s*name)\s*:/i.test(this.stepBuffer)) {
+            if (this.wakeTimer) {
+              clearTimeout(this.wakeTimer);
+              this.wakeTimer = null;
+            }
+            this.stepBuffer = '';
+            this.stage = 'WAIT_PASS';
+            this.socket.write(this.username + '\r\n');
+            return;
+          }
+          if (/password\s*:/i.test(this.stepBuffer)) {
+            if (this.wakeTimer) {
+              clearTimeout(this.wakeTimer);
+              this.wakeTimer = null;
+            }
+            this.stepBuffer = '';
+            this.stage = 'WAIT_PROMPT';
+            this.socket.write(this.password + '\r\n');
+            return;
+          }
+          const promptCheck = hasCliPromptAtEnd(this.stepBuffer);
+          if (promptCheck.isPrompt) {
+            if (this.wakeTimer) {
+              clearTimeout(this.wakeTimer);
+              this.wakeTimer = null;
+            }
+            if (promptCheck.isUserMode) {
+              this.stepBuffer = '';
+              this.stage = 'WAIT_ENABLE_PASS';
+              this.socket.write('enable\r\n');
+            } else {
+              enterInitTerminal(promptCheck.mode);
+            }
+            return;
+          }
+        } else if (this.stage === 'WAIT_PASS') {
+          if (/password\s*:/i.test(this.stepBuffer)) {
+            this.stepBuffer = '';
+            this.stage = 'WAIT_PROMPT';
+            this.socket.write(this.password + '\r\n');
+            return;
+          }
+          const promptCheck = hasCliPromptAtEnd(this.stepBuffer);
+          if (promptCheck.isPrompt) {
+            enterInitTerminal(promptCheck.mode);
+            return;
+          }
+        } else if (this.stage === 'WAIT_PROMPT' || this.stage === 'WAIT_ENABLE_PASS') {
+          if (/(username|login|user\s*name)\s*:/i.test(this.stepBuffer)) {
+            const msg =
+              'OLT Telnet login ditolak (kembali ke prompt Username). Background polling dijeda 10 menit agar user tidak ter-lock.';
+            tripTelnetAuthBackoff(this.host, this.port, msg);
+            this.settleConnect({
+              ok: false,
+              reachable: true,
+              authLocked: true,
+              error: msg,
+              output: cleanZteCliText(this.loginOutput),
+            });
+            this.finalizeClosed();
+            return;
+          }
+          if (this.stage === 'WAIT_ENABLE_PASS' && /password\s*:/i.test(this.stepBuffer)) {
+            this.stepBuffer = '';
+            this.stage = 'WAIT_PROMPT';
+            this.socket.write(this.enablePassword + '\r\n');
+            return;
+          }
+          const promptCheck = hasCliPromptAtEnd(this.stepBuffer);
+          if (promptCheck.isPrompt) {
+            if (promptCheck.isUserMode) {
+              this.stepBuffer = '';
+              this.stage = 'WAIT_ENABLE_PASS';
+              this.socket.write('enable\r\n');
+            } else {
+              enterInitTerminal(promptCheck.mode);
+            }
+            return;
+          }
+        }
+        return;
+      }
+
+      // EXEC_CMDS phase
+      if (this.stage === 'EXEC_CMDS') {
+        this.batchReceivedAnyData = true;
+        this.batchOutput += text;
+        this.stepBuffer += text;
+
+        // Handle `--More--` paging automatically
+        if (/--\s*More\s*--/i.test(this.stepBuffer)) {
+          this.stepBuffer = this.stepBuffer.replace(/--\s*More\s*--[\x08 \t]*/gi, '');
+          this.batchOutput = this.batchOutput.replace(/--\s*More\s*--[\x08 \t]*/gi, '');
+          try {
+            this.socket.write(' ');
+          } catch {
+            // ignore
+          }
+          this.armCommandWatchdog(this.batchCurrentCmd);
+          return;
+        }
+
+        // Handle interactive confirmation prompts
+        if (
+          /(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\)|confirm\s+to\s+\w+|are\s+you\s+sure)/i.test(
+            this.stepBuffer
+          )
+        ) {
+          this.stepBuffer = '';
+          try {
+            this.socket.write('yes\r\n');
+          } catch {
+            // ignore
+          }
+          this.armCommandWatchdog(this.batchCurrentCmd);
+          return;
+        }
+
+        this.armCommandWatchdog(this.batchCurrentCmd);
+
+        if (this.batchWaitingForPrompt) {
+          const isFullRunCfg = /^show\s+running-config\s*$/i.test(
+            this.batchCurrentCmd.trim()
+          );
+          if (
+            isFullRunCfg &&
+            /building\s+configuration/i.test(this.stepBuffer) &&
+            !/\bend\b/i.test(this.stepBuffer) &&
+            !/interface\s+/i.test(this.stepBuffer)
+          ) {
+            return;
+          }
+
+          const promptCheck = hasCliPromptAtEnd(this.stepBuffer);
+          if (promptCheck.isPrompt) {
+            this.currentPromptMode = promptCheck.mode;
+            if (this.promptDebounceTimer) clearTimeout(this.promptDebounceTimer);
+            this.promptDebounceTimer = setTimeout(() => {
+              if (this.batchWaitingForPrompt && this.stage === 'EXEC_CMDS') {
+                this.batchWaitingForPrompt = false;
+                this.sendNextCommand();
+              }
+            }, 90);
+          }
+        }
+      }
+    });
+
+    this.socket.on('end', () => {
+      this.finalizeClosed();
+    });
+
+    this.socket.on('close', () => {
+      this.finalizeClosed();
+    });
+
+    this.socket.on('error', (err) => {
+      if (this.connectResolve && this.stage !== 'LOGGING_OUT') {
+        this.settleConnect({
+          ok: false,
+          reachable: false,
+          error: err.message,
+          output: cleanZteCliText(this.loginOutput),
+        });
+      }
+      this.finalizeClosed();
+    });
+  }
+}
+
+const telnetSessionPool = new Map<string, PooledOltTelnetSession>();
+
+async function closePooledTelnetSession(host: string, port: number): Promise<void> {
+  const hostKey = getTelnetHostKey(host, port);
+  const existing = telnetSessionPool.get(hostKey);
+  if (existing) {
+    await existing.gracefulClose('credential-or-reset');
+  }
+}
+
+async function closeAllPooledTelnetSessions(): Promise<void> {
+  const sessions = Array.from(telnetSessionPool.values());
+  await Promise.allSettled(sessions.map((s) => s.gracefulClose('shutdown')));
+}
+
+// Ensure restarting/stopping the server cleanly logs out all OLT VTY sessions!
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(sig, () => {
+    void closeAllPooledTelnetSessions().finally(() => {
+      process.exit(0);
+    });
+  });
 }
 
 async function executeTelnetSession(params: {
@@ -1302,7 +2264,7 @@ async function executeTelnetSession(params: {
   const hostKey = getTelnetHostKey(params.host, portNum);
   const normalizedCmds = normalizeCliCommandsForExecution(params.commands);
 
-  // Guard 1: Check lockout/max-session circuit breaker for background polls
+  // Guard 1: Check 10-min anti-lockout circuit breaker for background polls
   const backoff = telnetHostAuthBackoff.get(hostKey);
   if (backoff && Date.now() < backoff.untilMs) {
     if (params.isBackground) {
@@ -1314,14 +2276,14 @@ async function executeTelnetSession(params: {
         output: '',
         commandsExecuted: [],
         durationMs: 0,
-        error: `Telnet paused (cooldown): ${backoff.reason}`,
+        error: `Telnet dijeda (anti-lockout): ${backoff.reason}`,
       };
     }
-    // Manual user action explicitly clears backoff so user can retry after fixing credentials/unlocking
+    // Manual user action explicitly clears backoff so user can retry after unlocking/fixing credentials
     telnetHostAuthBackoff.delete(hostKey);
   }
 
-  // Guard 2: If a Telnet session is already running on this OLT, skip background polls instead of piling up VTY logins!
+  // Guard 2: If a command batch is already running on this OLT, skip background polls instead of queuing
   if (params.isBackground && telnetHostActive.has(hostKey)) {
     return {
       ok: true,
@@ -1333,7 +2295,7 @@ async function executeTelnetSession(params: {
     };
   }
 
-  // Guard 3: Strict per-OLT mutex queue (max 1 concurrent Telnet session per host:port)
+  // Guard 3: Strict per-OLT mutex queue (max 1 active operation & max 1 persistent VTY per host:port)
   const prevChain = telnetHostQueue.get(hostKey) || Promise.resolve();
   let releaseLock!: () => void;
   const myLock = new Promise<void>((res) => {
@@ -1344,7 +2306,7 @@ async function executeTelnetSession(params: {
 
   await prevChain;
 
-  // Re-check backoff & cooldown after acquiring mutex
+  // Re-check backoff after acquiring mutex
   const postWaitBackoff = telnetHostAuthBackoff.get(hostKey);
   if (params.isBackground && postWaitBackoff && Date.now() < postWaitBackoff.untilMs) {
     releaseLock();
@@ -1356,638 +2318,109 @@ async function executeTelnetSession(params: {
       output: '',
       commandsExecuted: [],
       durationMs: Date.now() - startTime,
-      error: `Telnet paused (cooldown): ${postWaitBackoff.reason}`,
+      error: `Telnet dijeda (anti-lockout): ${postWaitBackoff.reason}`,
     };
-  }
-
-  const lastClosed = telnetHostLastClosedAt.get(hostKey) || 0;
-  const waitCooldownMs = TELNET_MIN_COOLDOWN_MS - (Date.now() - lastClosed);
-  if (waitCooldownMs > 0) {
-    await new Promise((r) => setTimeout(r, waitCooldownMs));
   }
 
   telnetHostActive.add(hostKey);
 
-  try {
-    return await executeTelnetSessionInner({
-      ...params,
+  const hasHeavyShow = normalizedCmds.some((c) =>
+    /^(show\s+running-config|show\s+gpon|show\s+onu|write|wr)/i.test(c)
+  );
+  const batchTimeoutMs =
+    params.timeoutMs ||
+    Math.max(hasHeavyShow ? 60000 : 28000, normalizedCmds.length * 700 + 15000);
+  const credSig = getTelnetCredSignature(
+    params.username,
+    params.password,
+    params.enablePassword
+  );
+
+  const openFreshSession = async (): Promise<
+    | { session: PooledOltTelnetSession; errorRes?: undefined }
+    | { session?: undefined; errorRes: PooledBatchResult }
+  > => {
+    const lastClosed = telnetHostLastClosedAt.get(hostKey) || 0;
+    const waitCooldownMs = TELNET_MIN_COOLDOWN_MS - (Date.now() - lastClosed);
+    if (waitCooldownMs > 0) {
+      await new Promise((r) => setTimeout(r, waitCooldownMs));
+    }
+
+    const session = new PooledOltTelnetSession({
+      host: params.host,
       port: portNum,
-      normalizedCmds,
-      startTime,
+      username: params.username,
+      password: params.password,
+      enablePassword: params.enablePassword,
     });
+    telnetSessionPool.set(hostKey, session);
+
+    const connRes = await session.connectAndAuthenticate();
+    if (!connRes.ok) {
+      return {
+        errorRes: {
+          ok: false,
+          reachable: connRes.reachable,
+          authLocked: connRes.authLocked,
+          output: connRes.output,
+          commandsExecuted: normalizedCmds,
+          durationMs: Date.now() - startTime,
+          error: connRes.error,
+        },
+      };
+    }
+    return { session };
+  };
+
+  try {
+    let existing = telnetSessionPool.get(hostKey);
+    if (existing && existing.credSignature !== credSig) {
+      await existing.gracefulClose('credential-changed');
+      existing = undefined;
+    }
+
+    // Fast path: REUSE the already-authenticated persistent VTY session (ZERO new login!)
+    if (existing && existing.isAliveAndReady()) {
+      const reusedRes = await existing.executeBatch(
+        normalizedCmds,
+        batchTimeoutMs,
+        true
+      );
+      if (!reusedRes.staleReusedSocket) {
+        return reusedRes;
+      }
+      // If the OLT's own idle exec-timeout had just closed the socket, fall through ONCE to reconnect cleanly
+    } else if (existing) {
+      await existing.gracefulClose('stale');
+    }
+
+    // Check backoff again before opening a fresh TCP/Telnet login
+    const beforeFreshBackoff = telnetHostAuthBackoff.get(hostKey);
+    if (params.isBackground && beforeFreshBackoff && Date.now() < beforeFreshBackoff.untilMs) {
+      return {
+        ok: false,
+        reachable: true,
+        skipped: true,
+        authLocked: true,
+        output: '',
+        commandsExecuted: [],
+        durationMs: Date.now() - startTime,
+        error: `Telnet dijeda (anti-lockout): ${beforeFreshBackoff.reason}`,
+      };
+    }
+
+    const fresh = await openFreshSession();
+    if (fresh.errorRes || !fresh.session) {
+      return fresh.errorRes!;
+    }
+    return await fresh.session.executeBatch(normalizedCmds, batchTimeoutMs, false);
   } finally {
     telnetHostActive.delete(hostKey);
-    telnetHostLastClosedAt.set(hostKey, Date.now());
     releaseLock();
     if (telnetHostQueue.get(hostKey) === nextChain) {
       telnetHostQueue.delete(hostKey);
     }
   }
-}
-
-function executeTelnetSessionInner(params: {
-  host: string;
-  port: number;
-  username?: string;
-  password?: string;
-  enablePassword?: string;
-  commands: string[];
-  normalizedCmds: string[];
-  timeoutMs?: number;
-  startTime: number;
-}): Promise<{
-  ok: boolean;
-  reachable: boolean;
-  authLocked?: boolean;
-  output: string;
-  commandsExecuted: string[];
-  durationMs: number;
-  error?: string;
-}> {
-  const { normalizedCmds, startTime } = params;
-  const hasHeavyShow = normalizedCmds.some((c) =>
-    /^(show\s+running-config|show\s+gpon|show\s+onu|write|wr)/i.test(c)
-  );
-  const timeout =
-    params.timeoutMs ||
-    Math.max(hasHeavyShow ? 60000 : 22000, normalizedCmds.length * 550 + 12000);
-
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    let fullOutput = '';
-    let stepBuffer = '';
-    let settled = false;
-    let tcpConnected = false;
-
-    type SessionStage =
-      | 'WAIT_USER'
-      | 'WAIT_PASS'
-      | 'WAIT_ENABLE_PASS'
-      | 'WAIT_PROMPT'
-      | 'EXEC_CMDS'
-      | 'LOGGING_OUT'
-      | 'DONE';
-
-    let stage: SessionStage = 'WAIT_USER';
-    const cmdQueue: string[] = ['terminal length 0', ...normalizedCmds];
-    let cmdIndex = 0;
-    let currentCmd = '';
-    let waitingForPrompt = false;
-    let sawOnuRegistration = false;
-    let currentPromptMode = '';
-    let inConfigTerminal = false;
-    let autoReConfigCount = 0;
-    let logoutExitAttempts = 0;
-    let pendingFinishResult: {
-      reachable: boolean;
-      output: string;
-      error?: string;
-      authLocked?: boolean;
-    } | null = null;
-    let stepTimer: NodeJS.Timeout | null = null;
-    let wakeTimer: NodeJS.Timeout | null = null;
-    let promptDebounceTimer: NodeJS.Timeout | null = null;
-    let connectTimer: NodeJS.Timeout | null = null;
-    let logoutTimer: NodeJS.Timeout | null = null;
-
-    const clearTimers = () => {
-      if (stepTimer) {
-        clearTimeout(stepTimer);
-        stepTimer = null;
-      }
-      if (wakeTimer) {
-        clearTimeout(wakeTimer);
-        wakeTimer = null;
-      }
-      if (promptDebounceTimer) {
-        clearTimeout(promptDebounceTimer);
-        promptDebounceTimer = null;
-      }
-      if (connectTimer) {
-        clearTimeout(connectTimer);
-        connectTimer = null;
-      }
-      if (logoutTimer) {
-        clearTimeout(logoutTimer);
-        logoutTimer = null;
-      }
-    };
-
-    const finish = (
-      reachable: boolean,
-      output: string,
-      error?: string,
-      authLocked?: boolean
-    ) => {
-      if (settled) return;
-      settled = true;
-      stage = 'DONE';
-      clearTimers();
-      try {
-        if (!socket.destroyed) {
-          socket.end();
-          setTimeout(() => {
-            try {
-              if (!socket.destroyed) socket.destroy();
-            } catch {
-              // ignore
-            }
-          }, 120);
-        }
-      } catch {
-        try {
-          socket.destroy();
-        } catch {
-          // ignore
-        }
-      }
-      resolve({
-        ok: reachable && !error,
-        reachable,
-        authLocked,
-        output: cleanZteCliText(output),
-        commandsExecuted: normalizedCmds,
-        durationMs: Date.now() - startTime,
-        error,
-      });
-    };
-
-    // Cleanly log out of ZTE VTY (`end` + `exit`) so the OLT immediately releases the VTY slot
-    // instead of leaving zombie sessions that fill `max-session` and lock the username!
-    const gracefulLogoutAndFinish = (
-      reachable: boolean,
-      output: string,
-      error?: string
-    ) => {
-      if (settled) return;
-      if (!tcpConnected || socket.destroyed || stage === 'WAIT_USER' || stage === 'WAIT_PASS') {
-        finish(reachable, output, error);
-        return;
-      }
-      if (stage === 'LOGGING_OUT') return;
-
-      stage = 'LOGGING_OUT';
-      pendingFinishResult = { reachable, output, error };
-      if (stepTimer) {
-        clearTimeout(stepTimer);
-        stepTimer = null;
-      }
-      if (promptDebounceTimer) {
-        clearTimeout(promptDebounceTimer);
-        promptDebounceTimer = null;
-      }
-      stepBuffer = '';
-      logoutExitAttempts = 1;
-
-      try {
-        // Send Ctrl+C first when aborting on timeout/error so any stuck pager/command yields back to CLI prompt
-        if (error) {
-          socket.write('\x03');
-        }
-        if (inConfigTerminal || currentPromptMode !== '') {
-          socket.write('end\r\n');
-          setTimeout(() => {
-            if (!settled && !socket.destroyed && stage === 'LOGGING_OUT') {
-              try {
-                socket.write('exit\r\n');
-              } catch {
-                // ignore
-              }
-            }
-          }, 220);
-        } else {
-          socket.write('exit\r\n');
-        }
-      } catch {
-        finish(reachable, output, error);
-        return;
-      }
-
-      // Wait up to 2500ms for OLT to close the VTY cleanly via FIN (resolves immediately on `end`/`close`)
-      logoutTimer = setTimeout(() => {
-        if (!settled && pendingFinishResult) {
-          const r = pendingFinishResult;
-          finish(r.reachable, r.output, r.error, r.authLocked);
-        }
-      }, 2500);
-    };
-
-    const armCommandWatchdog = (cmd: string) => {
-      if (stepTimer) {
-        clearTimeout(stepTimer);
-        stepTimer = null;
-      }
-      const isFullRunCfg = /^show\s+running-config\s*$/i.test(cmd.trim());
-      const isSlowCmd = /^(write|wr|show\s+running-config|show\s+onu|show\s+gpon|show\s+pon|show\s+card|reset-card|no\s+onu\s+\d+|onu\s+\d+\s+type)/i.test(
-        cmd.trim()
-      );
-      const idleLimitMs = isFullRunCfg ? 22000 : isSlowCmd ? 10000 : 900;
-      stepTimer = setTimeout(() => {
-        if (waitingForPrompt && stage === 'EXEC_CMDS' && !settled) {
-          waitingForPrompt = false;
-          sendNextCommand();
-        }
-      }, idleLimitMs);
-    };
-
-    const sendNextCommand = () => {
-      if (settled) return;
-      if (stepTimer) {
-        clearTimeout(stepTimer);
-        stepTimer = null;
-      }
-      if (promptDebounceTimer) {
-        clearTimeout(promptDebounceTimer);
-        promptDebounceTimer = null;
-      }
-
-      if (cmdIndex >= cmdQueue.length) {
-        gracefulLogoutAndFinish(true, fullOutput);
-        return;
-      }
-
-      const prevCmd = currentCmd;
-      let nextCmd = '';
-      while (cmdIndex < cmdQueue.length) {
-        const candidate = cmdQueue[cmdIndex++];
-        // Guard: if OLT is ALREADY at ZXAN(config)# and more config lines remain before `end`/`write`,
-        // skip `exit` so a failed sub-block (e.g. `gpon`) never drops out of configure terminal!
-        if (/^exit$/i.test(candidate) && currentPromptMode === 'config' && inConfigTerminal) {
-          const remaining = cmdQueue.slice(cmdIndex);
-          const hasMoreConfigAfterExit = remaining.some(
-            (c) => !/^(end|write|wr|exit)$/i.test(c.trim())
-          );
-          if (hasMoreConfigAfterExit) {
-            continue;
-          }
-        }
-        nextCmd = candidate;
-        break;
-      }
-
-      if (!nextCmd) {
-        gracefulLogoutAndFinish(true, fullOutput);
-        return;
-      }
-
-      // Guard: if we unexpectedly fell back to privileged EXEC (`ZXAN#`, mode === '') while still
-      // supposed to be inside `configure terminal`, automatically re-enter `configure terminal`.
-      if (
-        inConfigTerminal &&
-        currentPromptMode === '' &&
-        autoReConfigCount < 3 &&
-        !/^(configure\s+terminal|conf\s+t|end|write|wr|exit|terminal\s+|show\s+)/i.test(nextCmd)
-      ) {
-        autoReConfigCount++;
-        cmdIndex--;
-        nextCmd = 'configure terminal';
-      }
-
-      currentCmd = nextCmd;
-      if (/^(configure\s+terminal|conf\s+t)$/i.test(currentCmd)) {
-        inConfigTerminal = true;
-      } else if (/^end$/i.test(currentCmd)) {
-        inConfigTerminal = false;
-      }
-      if (/^onu\s+\d+\s+type\s+/i.test(currentCmd)) {
-        sawOnuRegistration = true;
-      }
-
-      // If we just ran `no onu <idx>`, pause 800ms before `onu <idx> type ALL sn ...`
-      // so the ZTE C300 finishes removing the old ONU instance before re-creating it
-      if (/^no\s+onu\s+\d+/i.test(prevCmd) && /^onu\s+\d+\s+type\s+/i.test(currentCmd)) {
-        setTimeout(() => {
-          if (settled) return;
-          stepBuffer = '';
-          waitingForPrompt = true;
-          socket.write(currentCmd + '\r\n');
-          armCommandWatchdog(currentCmd);
-        }, 800);
-        return;
-      }
-
-      // If we just registered a new ONU (`onu <idx> type ALL sn ...`) in this session,
-      // pause 1200ms before entering `pon-onu-mng` so the ZTE C300 finishes creating
-      // the ONU OMCI MIB context before pushing `pppoe 1 nat enable ...`
-      if (sawOnuRegistration && /^pon-onu-mng\s+/i.test(currentCmd)) {
-        sawOnuRegistration = false;
-        setTimeout(() => {
-          if (settled) return;
-          stepBuffer = '';
-          waitingForPrompt = true;
-          socket.write(currentCmd + '\r\n');
-          armCommandWatchdog(currentCmd);
-        }, 1200);
-        return;
-      }
-
-      stepBuffer = '';
-      waitingForPrompt = true;
-      socket.write(currentCmd + '\r\n');
-      armCommandWatchdog(currentCmd);
-    };
-
-    socket.setTimeout(timeout);
-
-    // Fast TCP connect guard (4.5s) so unreachable OLTs fail immediately without waiting 60s
-    connectTimer = setTimeout(() => {
-      if (!tcpConnected && !settled) {
-        finish(
-          false,
-          fullOutput,
-          `TCP connect timed out to ${params.host}:${params.port} (4500ms)`
-        );
-      }
-    }, 4500);
-
-    socket.connect(params.port || 23, params.host, () => {
-      tcpConnected = true;
-      if (connectTimer) {
-        clearTimeout(connectTimer);
-        connectTimer = null;
-      }
-      // Only send a wakeup CRLF if the OLT sends zero text for 3.5s after TCP connect
-      wakeTimer = setTimeout(() => {
-        if (stage === 'WAIT_USER' && stepBuffer.trim().length === 0 && !settled) {
-          socket.write('\r\n');
-        }
-      }, 3500);
-    });
-
-    socket.on('data', (rawChunk: Buffer) => {
-      const text = handleTelnetIacAndExtractText(socket, rawChunk);
-      if (!text) return;
-
-      if (stage === 'LOGGING_OUT') {
-        stepBuffer += text;
-        if (/save.*(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\))/i.test(stepBuffer)) {
-          stepBuffer = '';
-          try {
-            socket.write('no\r\n');
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        if (/(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\)|confirm)/i.test(stepBuffer)) {
-          stepBuffer = '';
-          try {
-            socket.write('yes\r\n');
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        const promptCheck = hasCliPromptAtEnd(stepBuffer);
-        if (promptCheck.isPrompt && logoutExitAttempts < 4) {
-          logoutExitAttempts++;
-          stepBuffer = '';
-          try {
-            socket.write(promptCheck.mode ? 'end\r\n' : 'exit\r\n');
-          } catch {
-            // ignore
-          }
-        }
-        return;
-      }
-
-      fullOutput += text;
-      stepBuffer += text;
-
-      // Immediate detection of ZTE account lock / max-session exhaustion during login phases
-      if (
-        stage === 'WAIT_USER' ||
-        stage === 'WAIT_PASS' ||
-        stage === 'WAIT_PROMPT' ||
-        stage === 'WAIT_ENABLE_PASS'
-      ) {
-        if (TELNET_LOCKOUT_OR_MAX_SESSION_RE.test(stepBuffer)) {
-          const msg =
-            'OLT Telnet ditolak: Username terkunci atau max-session VTY penuh. Background polling dijeda 5 menit.';
-          tripTelnetAuthBackoff(params.host, params.port, msg);
-          finish(false, fullOutput, msg, true);
-          return;
-        }
-        if (TELNET_AUTH_FAIL_RE.test(stepBuffer)) {
-          const msg =
-            'OLT Telnet authentication failed (username/password ditolak). Background polling dijeda 5 menit agar user tidak ter-lock.';
-          tripTelnetAuthBackoff(params.host, params.port, msg);
-          finish(false, fullOutput, msg, true);
-          return;
-        }
-      }
-
-      // Handle `--More--` paging automatically and reset watchdog timer
-      if (/--\s*More\s*--/i.test(stepBuffer)) {
-        stepBuffer = stepBuffer.replace(/--\s*More\s*--[\x08 \t]*/gi, '');
-        fullOutput = fullOutput.replace(/--\s*More\s*--[\x08 \t]*/gi, '');
-        socket.write(' ');
-        if (stage === 'EXEC_CMDS') {
-          armCommandWatchdog(currentCmd);
-        }
-        return;
-      }
-
-      // Handle ZTE/Huawei interactive confirmation prompts: `[yes/no]:`, `(y/n)`, `Confirm to`
-      if (
-        /(\[yes\/no\]|\(y\/n\)|confirm\s+to\s+\w+|are\s+you\s+sure)/i.test(
-          stepBuffer
-        )
-      ) {
-        stepBuffer = '';
-        socket.write('yes\r\n');
-        if (stage === 'EXEC_CMDS') {
-          armCommandWatchdog(currentCmd);
-        }
-        return;
-      }
-
-      if (stage === 'WAIT_USER') {
-        if (/(username|login|user\s*name)\s*:/i.test(stepBuffer)) {
-          if (wakeTimer) {
-            clearTimeout(wakeTimer);
-            wakeTimer = null;
-          }
-          stepBuffer = '';
-          stage = 'WAIT_PASS';
-          socket.write((params.username || 'zte') + '\r\n');
-          return;
-        }
-        if (/password\s*:/i.test(stepBuffer)) {
-          if (wakeTimer) {
-            clearTimeout(wakeTimer);
-            wakeTimer = null;
-          }
-          stepBuffer = '';
-          stage = 'WAIT_PROMPT';
-          socket.write((params.password || '') + '\r\n');
-          return;
-        }
-        const promptCheck = hasCliPromptAtEnd(stepBuffer);
-        if (promptCheck.isPrompt) {
-          if (wakeTimer) {
-            clearTimeout(wakeTimer);
-            wakeTimer = null;
-          }
-          clearTelnetAuthBackoff(params.host, params.port);
-          if (promptCheck.isUserMode) {
-            stepBuffer = '';
-            stage = 'WAIT_ENABLE_PASS';
-            socket.write('enable\r\n');
-          } else {
-            stepBuffer = '';
-            stage = 'EXEC_CMDS';
-            sendNextCommand();
-          }
-          return;
-        }
-      } else if (stage === 'WAIT_PASS') {
-        if (/password\s*:/i.test(stepBuffer)) {
-          stepBuffer = '';
-          stage = 'WAIT_PROMPT';
-          socket.write((params.password || '') + '\r\n');
-          return;
-        }
-        const promptCheck = hasCliPromptAtEnd(stepBuffer);
-        if (promptCheck.isPrompt) {
-          clearTelnetAuthBackoff(params.host, params.port);
-          stepBuffer = '';
-          stage = 'EXEC_CMDS';
-          sendNextCommand();
-          return;
-        }
-      } else if (stage === 'WAIT_PROMPT' || stage === 'WAIT_ENABLE_PASS') {
-        // If OLT re-prompts Username: after sending password, credentials were rejected — abort immediately so we don't trigger account lock!
-        if (/(username|login|user\s*name)\s*:/i.test(stepBuffer)) {
-          const msg =
-            'OLT Telnet login ditolak (kembali ke prompt Username). Background polling dijeda 5 menit agar user tidak ter-lock.';
-          tripTelnetAuthBackoff(params.host, params.port, msg);
-          finish(false, fullOutput, msg, true);
-          return;
-        }
-        if (stage === 'WAIT_ENABLE_PASS' && /password\s*:/i.test(stepBuffer)) {
-          stepBuffer = '';
-          stage = 'WAIT_PROMPT';
-          socket.write(
-            (params.enablePassword || params.password || 'zxr10') + '\r\n'
-          );
-          return;
-        }
-        const promptCheck = hasCliPromptAtEnd(stepBuffer);
-        if (promptCheck.isPrompt) {
-          clearTelnetAuthBackoff(params.host, params.port);
-          if (promptCheck.isUserMode) {
-            stepBuffer = '';
-            stage = 'WAIT_ENABLE_PASS';
-            socket.write('enable\r\n');
-          } else {
-            stepBuffer = '';
-            stage = 'EXEC_CMDS';
-            sendNextCommand();
-          }
-          return;
-        }
-      } else if (stage === 'EXEC_CMDS') {
-        // Reset idle watchdog on every incoming data chunk while streaming output
-        armCommandWatchdog(currentCmd);
-
-        if (waitingForPrompt) {
-          // If running full `show running-config`, do not conclude while still at `Building configuration...`
-          const isFullRunCfg = /^show\s+running-config\s*$/i.test(currentCmd.trim());
-          if (
-            isFullRunCfg &&
-            /building\s+configuration/i.test(stepBuffer) &&
-            !/\bend\b/i.test(stepBuffer) &&
-            !/interface\s+/i.test(stepBuffer)
-          ) {
-            return;
-          }
-
-          const promptCheck = hasCliPromptAtEnd(stepBuffer);
-          if (promptCheck.isPrompt) {
-            currentPromptMode = promptCheck.mode;
-            if (promptDebounceTimer) clearTimeout(promptDebounceTimer);
-            promptDebounceTimer = setTimeout(() => {
-              if (waitingForPrompt && stage === 'EXEC_CMDS' && !settled) {
-                waitingForPrompt = false;
-                sendNextCommand();
-              }
-            }, 90);
-          }
-        }
-      }
-    });
-
-    const handlePrematureSocketClose = (defaultMsg: string) => {
-      if (stage === 'LOGGING_OUT' && pendingFinishResult) {
-        const r = pendingFinishResult;
-        finish(r.reachable, r.output, r.error, r.authLocked);
-        return;
-      }
-      if (fullOutput.length > 0 && stage === 'EXEC_CMDS') {
-        finish(true, fullOutput);
-        return;
-      }
-      if (settled) return;
-
-      const isLockedOrFull =
-        TELNET_LOCKOUT_OR_MAX_SESSION_RE.test(fullOutput) ||
-        TELNET_AUTH_FAIL_RE.test(fullOutput);
-      const isLoginPhase =
-        tcpConnected &&
-        (stage === 'WAIT_USER' ||
-          stage === 'WAIT_PASS' ||
-          stage === 'WAIT_PROMPT' ||
-          stage === 'WAIT_ENABLE_PASS');
-
-      if (isLockedOrFull) {
-        const msg =
-          'Koneksi ditutup OLT (max-session penuh / user terkunci / auth ditolak). Background polling dijeda 5 menit.';
-        tripTelnetAuthBackoff(params.host, params.port, msg);
-        finish(false, fullOutput, msg, true);
-      } else if (isLoginPhase) {
-        const msg =
-          'OLT menutup sesi saat login (kemungkinan max-session penuh atau user terkunci).';
-        const tripped = recordTelnetLoginFailureAndMaybeBackoff(
-          params.host,
-          params.port,
-          msg
-        );
-        finish(false, fullOutput, msg, tripped);
-      } else {
-        finish(false, fullOutput, defaultMsg);
-      }
-    };
-
-    socket.on('end', () => {
-      handlePrematureSocketClose('Koneksi Telnet ditutup oleh OLT.');
-    });
-
-    socket.on('close', () => {
-      handlePrematureSocketClose('Koneksi Telnet tertutup sebelum selesai.');
-    });
-
-    socket.on('timeout', () => {
-      if (fullOutput.length > 0 && stage === 'EXEC_CMDS') {
-        gracefulLogoutAndFinish(true, fullOutput);
-      } else {
-        gracefulLogoutAndFinish(
-          false,
-          fullOutput,
-          `Connection timed out to ${params.host}:${params.port} (${timeout}ms)`
-        );
-      }
-    });
-
-    socket.on('error', (err) => {
-      if (stage === 'LOGGING_OUT' && pendingFinishResult) {
-        const r = pendingFinishResult;
-        finish(r.reachable, r.output, r.error, r.authLocked);
-      } else {
-        finish(false, fullOutput, err.message);
-      }
-    });
-  });
 }
 
 /**
@@ -3847,6 +4280,7 @@ app.post(
         ) {
           clearTelnetAuthBackoff(prevOlt.ip_address, prevOlt.telnet_port);
           clearTelnetAuthBackoff(resolvedOlt.ip_address, resolvedOlt.telnet_port);
+          void closePooledTelnetSession(prevOlt.ip_address, prevOlt.telnet_port);
         }
         return resolvedOlt;
       });
@@ -5380,43 +5814,23 @@ app.post('/api/olts/ping-status', async (req, res) => {
         const currentStatus: 'ONLINE' | 'OFFLINE' =
           o.status === 'OFFLINE' ? 'OFFLINE' : 'ONLINE';
         const hostKey = getTelnetHostKey(o.ip_address, o.telnet_port);
-        const health = oltHealthTracker.get(o.id);
-        const recentlyReachable =
-          health && Date.now() - health.lastReachableAtMs < 65_000;
-        const inAuthBackoff =
-          telnetHostAuthBackoff.has(hostKey) &&
-          Date.now() < (telnetHostAuthBackoff.get(hostKey)?.untilMs || 0);
+        const pooled = telnetSessionPool.get(hostKey);
 
-        // CRITICAL: Never open raw TCP sockets to Telnet port 23 for ONLINE OLTs!
-        // Raw port-23 connects allocate VTY login slots on ZTE C300/C320 without logging out,
-        // filling `max-session` and locking the username. ONLINE OLTs are already health-checked
-        // cleanly by serialized `poll-realtime` Telnet sessions with graceful `exit`.
-        // Only use raw TCP reachability probe when an OLT is currently OFFLINE to detect recovery.
-        if (
-          currentStatus === 'ONLINE' ||
-          oltPollInFlight.has(o.id) ||
-          telnetHostActive.has(hostKey) ||
-          inAuthBackoff ||
-          recentlyReachable
-        ) {
-          statuses[o.id] = currentStatus;
-          return { id: o.id, status: currentStatus };
+        // NEVER open raw unauthenticated TCP sockets to Telnet port 23!
+        // On ZTE C300/C320 every raw port-23 connect allocates a VTY login slot and counts
+        // toward max-session / lockout. Status is tracked purely via the persistent Telnet
+        // session pool and `poll-realtime` telemetry sessions.
+        if (pooled && !pooled.isClosed()) {
+          markOltReachable(o.id);
+          statuses[o.id] = 'ONLINE';
+          if (o.status !== 'ONLINE') {
+            changed = true;
+          }
+          return { id: o.id, status: 'ONLINE' as const };
         }
-        const reachable = await probeOltTcpReachable(
-          o.ip_address,
-          o.telnet_port,
-          OLT_PROBE_TIMEOUT_MS
-        );
-        const nextStatus = evaluateOltReachabilityStatus(
-          o.id,
-          currentStatus,
-          reachable
-        );
-        statuses[o.id] = nextStatus;
-        if (o.status !== nextStatus) {
-          changed = true;
-        }
-        return { id: o.id, status: nextStatus };
+
+        statuses[o.id] = currentStatus;
+        return { id: o.id, status: currentStatus };
       })
     );
 
@@ -5573,7 +5987,7 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
       password: olt.olt_password,
       enablePassword: olt.enable_password,
       commands: cmds,
-      timeoutMs: 24000,
+      timeoutMs: 45000,
       isBackground: isBgPoll,
     });
 
@@ -7783,7 +8197,7 @@ app.post('/api/olts/:id/poll-graphs', async (req, res) => {
       password: olt.olt_password,
       enablePassword: olt.enable_password,
       commands: cmds,
-      timeoutMs: 16000,
+      timeoutMs: 30000,
       isBackground: isBgGraphs,
     });
 
