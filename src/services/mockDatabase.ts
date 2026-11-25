@@ -71,6 +71,7 @@ export interface OltRecord {
   uptime_str: string;
   warning_rx_dbm: number;
   critical_rx_dbm: number;
+  reject_auth_below_dbm?: number | null;
   ntp_servers: string;
   tr069_profile_name: string;
   default_tr069_interface: string;

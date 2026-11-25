@@ -3816,32 +3816,44 @@ app.post(
       const currentDbState = await loadDatabaseState();
       const existingUsers = bootstrapAndHashUsers(currentDbState.users);
 
-      // Security enforcement: Only ADMIN can modify user accounts, OLT credentials, or TR-069 ACS secrets
+      // Always preserve masked/blank OLT secrets against existing DB record and reset Telnet lockout backoff when connection credentials change
+      nextState.olts = (nextState.olts || []).map((o) => {
+        const prevOlt = currentDbState.olts.find((eo) => eo.id === o.id);
+        if (!prevOlt) return o;
+        const resolvedOlt = {
+          ...o,
+          olt_password:
+            !o.olt_password || o.olt_password === MASKED_SECRET
+              ? prevOlt.olt_password
+              : o.olt_password,
+          enable_password:
+            !o.enable_password || o.enable_password === MASKED_SECRET
+              ? prevOlt.enable_password
+              : o.enable_password,
+          snmp_read_community:
+            !o.snmp_read_community || o.snmp_read_community === MASKED_SECRET
+              ? prevOlt.snmp_read_community
+              : o.snmp_read_community,
+          snmp_write_community:
+            !o.snmp_write_community || o.snmp_write_community === MASKED_SECRET
+              ? prevOlt.snmp_write_community
+              : o.snmp_write_community,
+        };
+        if (
+          prevOlt.ip_address !== resolvedOlt.ip_address ||
+          prevOlt.telnet_port !== resolvedOlt.telnet_port ||
+          prevOlt.olt_username !== resolvedOlt.olt_username ||
+          prevOlt.olt_password !== resolvedOlt.olt_password
+        ) {
+          clearTelnetAuthBackoff(prevOlt.ip_address, prevOlt.telnet_port);
+          clearTelnetAuthBackoff(resolvedOlt.ip_address, resolvedOlt.telnet_port);
+        }
+        return resolvedOlt;
+      });
+
+      // Security enforcement: Only ADMIN can modify user accounts or TR-069 ACS secrets
       if (authUser?.role !== 'ADMIN') {
         nextState.users = existingUsers;
-        nextState.olts = (nextState.olts || []).map((o) => {
-          const prevOlt = currentDbState.olts.find((eo) => eo.id === o.id);
-          if (!prevOlt) return o;
-          return {
-            ...o,
-            olt_password:
-              !o.olt_password || o.olt_password === MASKED_SECRET
-                ? prevOlt.olt_password
-                : o.olt_password,
-            enable_password:
-              !o.enable_password || o.enable_password === MASKED_SECRET
-                ? prevOlt.enable_password
-                : o.enable_password,
-            snmp_read_community:
-              !o.snmp_read_community || o.snmp_read_community === MASKED_SECRET
-                ? prevOlt.snmp_read_community
-                : o.snmp_read_community,
-            snmp_write_community:
-              !o.snmp_write_community || o.snmp_write_community === MASKED_SECRET
-                ? prevOlt.snmp_write_community
-                : o.snmp_write_community,
-          };
-        });
         nextState.tr069_profiles = currentDbState.tr069_profiles;
       } else if (Array.isArray(nextState.users) && nextState.users.length > 0) {
         nextState.users = nextState.users.map((u) => {

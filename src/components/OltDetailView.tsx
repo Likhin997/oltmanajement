@@ -158,13 +158,84 @@ Rack Shelf Slot CfgType RealType Port   HardVer SoftVer         Status
 1    1     11   SCXM    SCXM     0      V1.0.0                  Offline
 1    1     19   HUVQ    HUVQ     4      V1.0.0  V2.1.0          Insigh`);
 
-  // OLT Details modals
+  // OLT Details modals — Complete Full-Field Edit Form
   const [showEditOltModal, setShowEditOltModal] = useState(false);
-  const [editOltName, setEditOltName] = useState(olt.name);
-  const [editOltIp, setEditOltIp] = useState(olt.ip_address);
-  const [editWarnRx, setEditWarnRx] = useState(olt.warning_rx_dbm);
-  const [editCritRx, setEditCritRx] = useState(olt.critical_rx_dbm);
-  const [editNtp, setEditNtp] = useState(olt.ntp_servers);
+  const [showEditTelnetPass, setShowEditTelnetPass] = useState(false);
+  const [showEditEnablePass, setShowEditEnablePass] = useState(false);
+  const [showEditSnmpRo, setShowEditSnmpRo] = useState(false);
+  const [showEditSnmpRw, setShowEditSnmpRw] = useState(false);
+  const [editOltForm, setEditOltForm] = useState({
+    name: olt.name,
+    location: olt.location || '',
+    manufacturer: (olt.manufacturer || 'ZTE') as 'ZTE' | 'Huawei',
+    hardware_model: olt.hardware_model || 'ZTE-C300',
+    firmware_version: (olt.firmware_version || 'V2.1.0') as 'V2.1.0' | 'V1.2.5P3',
+    supported_pon_types: olt.supported_pon_types || 'GPON+EPON',
+    uplink_interface: olt.uplink_interface || 'gei_1/19/3',
+    ip_address: olt.ip_address || '',
+    protocol: (olt.protocol || 'TELNET') as 'TELNET' | 'SSH',
+    telnet_port: olt.telnet_port || 23,
+    ssh_port: olt.ssh_port || 22,
+    vpn_name: olt.vpn_name || '',
+    vpn_subnet: olt.vpn_subnet || '',
+    olt_username: olt.olt_username || '',
+    olt_password: olt.olt_password || '',
+    enable_password: olt.enable_password || '',
+    snmp_read_community: olt.snmp_read_community || '',
+    snmp_write_community: olt.snmp_write_community || '',
+    snmp_port: olt.snmp_port || 161,
+    snmp_traps_enabled: Boolean(olt.snmp_traps_enabled),
+    iptv_module: Boolean(olt.iptv_module),
+    warning_rx_dbm: olt.warning_rx_dbm ?? -26,
+    critical_rx_dbm: olt.critical_rx_dbm ?? -28,
+    reject_auth_below_dbm:
+      olt.reject_auth_below_dbm !== undefined && olt.reject_auth_below_dbm !== null
+        ? String(olt.reject_auth_below_dbm)
+        : '',
+    ntp_servers: olt.ntp_servers || '',
+    tr069_profile_name: olt.tr069_profile_name || '',
+    default_tr069_interface: olt.default_tr069_interface || 'Mgmt IP (recommended)',
+  });
+
+  const openEditOltModal = () => {
+    setEditOltForm({
+      name: olt.name || '',
+      location: olt.location || '',
+      manufacturer: (olt.manufacturer || 'ZTE') as 'ZTE' | 'Huawei',
+      hardware_model: olt.hardware_model || 'ZTE-C300',
+      firmware_version: (olt.firmware_version || 'V2.1.0') as 'V2.1.0' | 'V1.2.5P3',
+      supported_pon_types: olt.supported_pon_types || 'GPON+EPON',
+      uplink_interface: olt.uplink_interface || 'gei_1/19/3',
+      ip_address: olt.ip_address || '',
+      protocol: (olt.protocol || 'TELNET') as 'TELNET' | 'SSH',
+      telnet_port: Number(olt.telnet_port || 23),
+      ssh_port: Number(olt.ssh_port || 22),
+      vpn_name: olt.vpn_name || '',
+      vpn_subnet: olt.vpn_subnet || '',
+      olt_username: olt.olt_username || '',
+      olt_password: olt.olt_password || '',
+      enable_password: olt.enable_password || '',
+      snmp_read_community: olt.snmp_read_community || '',
+      snmp_write_community: olt.snmp_write_community || '',
+      snmp_port: Number(olt.snmp_port || 161),
+      snmp_traps_enabled: Boolean(olt.snmp_traps_enabled),
+      iptv_module: Boolean(olt.iptv_module),
+      warning_rx_dbm: olt.warning_rx_dbm ?? -26,
+      critical_rx_dbm: olt.critical_rx_dbm ?? -28,
+      reject_auth_below_dbm:
+        olt.reject_auth_below_dbm !== undefined && olt.reject_auth_below_dbm !== null
+          ? String(olt.reject_auth_below_dbm)
+          : '',
+      ntp_servers: olt.ntp_servers || '',
+      tr069_profile_name: olt.tr069_profile_name || db.tr069_profiles[0]?.profile_name || '',
+      default_tr069_interface: olt.default_tr069_interface || 'Mgmt IP (recommended)',
+    });
+    setShowEditTelnetPass(false);
+    setShowEditEnablePass(false);
+    setShowEditSnmpRo(false);
+    setShowEditSnmpRw(false);
+    setShowEditOltModal(true);
+  };
   const [showBackupsModal, setShowBackupsModal] = useState(false);
   const [importConfigText, setImportConfigText] = useState('');
   const [showMacTableModal, setShowMacTableModal] = useState(false);
@@ -758,7 +829,7 @@ ${oltVlans
               <>
                 <button
                   type="button"
-                  onClick={() => setShowEditOltModal(true)}
+                  onClick={openEditOltModal}
                   className="rounded bg-[#0275d8] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#025aa5]"
                 >
                   Edit OLT settings
@@ -1031,13 +1102,16 @@ ${oltVlans
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
                       IPTV module
                     </td>
-                    <td className="px-4 py-2.5 text-white">Disabled</td>
+                    <td className="px-4 py-2.5 text-white">
+                      {olt.iptv_module ? 'Enabled' : 'Disabled'}
+                    </td>
                   </tr>
                   <tr>
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
                       OLT hardware version
                     </td>
                     <td className="px-4 py-2.5 font-mono text-white">
+                      {olt.manufacturer ? `${olt.manufacturer} · ` : ''}
                       {olt.hardware_model}
                     </td>
                   </tr>
@@ -1045,19 +1119,34 @@ ${oltVlans
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
                       OLT software version
                     </td>
-                    <td className="px-4 py-2.5 text-white">2.1.0 (Detected)</td>
+                    <td className="px-4 py-2.5 text-white">
+                      {olt.firmware_version || 'V2.1.0'}
+                    </td>
                   </tr>
                   <tr>
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
                       Supported PON types
                     </td>
                     <td className="px-4 py-2.5 text-white">
-                      GPON+EPON (select this only if you use both)
+                      {olt.supported_pon_types || 'GPON+EPON'}
                     </td>
                   </tr>
                   <tr>
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
-                      Signal RX level "warning" (dBm)
+                      Location &amp; Uplink
+                    </td>
+                    <td className="px-4 py-2.5 text-white">
+                      <span>{olt.location || '—'}</span>
+                      {olt.uplink_interface && (
+                        <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                          {olt.uplink_interface}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5 font-semibold text-slate-200">
+                      Signal RX level &quot;warning&quot; (dBm)
                     </td>
                     <td className="px-4 py-2.5 font-mono text-white">
                       {olt.warning_rx_dbm}
@@ -1065,7 +1154,7 @@ ${oltVlans
                   </tr>
                   <tr>
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
-                      Signal RX level "critical" (dBm)
+                      Signal RX level &quot;critical&quot; (dBm)
                     </td>
                     <td className="px-4 py-2.5 font-mono text-white">
                       {olt.critical_rx_dbm}
@@ -1075,7 +1164,12 @@ ${oltVlans
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
                       Reject authorizations below (dBm)
                     </td>
-                    <td className="px-4 py-2.5 text-white">No limit</td>
+                    <td className="px-4 py-2.5 font-mono text-white">
+                      {olt.reject_auth_below_dbm !== undefined &&
+                      olt.reject_auth_below_dbm !== null
+                        ? `${olt.reject_auth_below_dbm} dBm`
+                        : 'No limit'}
+                    </td>
                   </tr>
                   <tr>
                     <td className="px-4 py-2.5 font-semibold text-slate-200">
@@ -1086,7 +1180,7 @@ ${oltVlans
                       {!isReadOnly && (
                         <button
                           type="button"
-                          onClick={() => setShowEditOltModal(true)}
+                          onClick={openEditOltModal}
                           className="rounded bg-[#5cb85c] px-2.5 py-1 font-sans text-xs font-bold text-white hover:bg-[#4cae4c]"
                         >
                           Edit NTP servers
@@ -3097,18 +3191,23 @@ ${oltVlans
         </div>
       )}
 
-      {/* MODAL 6: EDIT OLT SETTINGS */}
+      {/* MODAL 6: EDIT OLT SETTINGS (COMPLETE FULL-FIELD EDITOR) */}
       {showEditOltModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#151c28] p-6 text-xs text-slate-100 shadow-2xl">
-            <div className="mb-3 flex items-center justify-between border-b border-slate-700 pb-3">
-              <h3 className="text-base font-bold text-white">
-                Edit OLT Settings — {olt.name}
-              </h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-xs sm:p-4">
+          <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-[#151c28] text-xs text-slate-100 shadow-2xl">
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-700 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  Edit OLT Settings — {olt.name}
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Ubah seluruh konfigurasi identitas, jaringan, kredensial Telnet/SNMP, threshold sinyal, dan TR-069.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowEditOltModal(false)}
-                className="text-slate-400 hover:text-white"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -3116,81 +3215,610 @@ ${oltVlans
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateOltSettings(olt.id, {
-                  name: editOltName,
-                  ip_address: editOltIp,
-                  warning_rx_dbm: editWarnRx,
-                  critical_rx_dbm: editCritRx,
-                  ntp_servers: editNtp,
-                });
+                const parsedRejectBelow =
+                  editOltForm.reject_auth_below_dbm.trim() === ''
+                    ? null
+                    : Number(editOltForm.reject_auth_below_dbm);
+                const updatedPayload: Partial<OltRecord> = {
+                  name: editOltForm.name.trim() || olt.name,
+                  location: editOltForm.location.trim(),
+                  manufacturer: editOltForm.manufacturer,
+                  hardware_model: editOltForm.hardware_model.trim() || olt.hardware_model,
+                  firmware_version: editOltForm.firmware_version,
+                  supported_pon_types: editOltForm.supported_pon_types.trim() || 'GPON+EPON',
+                  uplink_interface: editOltForm.uplink_interface.trim() || 'gei_1/19/3',
+                  ip_address: editOltForm.ip_address.trim() || olt.ip_address,
+                  protocol: editOltForm.protocol,
+                  telnet_port: Number(editOltForm.telnet_port) || 23,
+                  ssh_port: Number(editOltForm.ssh_port) || 22,
+                  vpn_name: editOltForm.vpn_name.trim(),
+                  vpn_subnet: editOltForm.vpn_subnet.trim(),
+                  olt_username: editOltForm.olt_username.trim(),
+                  olt_password: editOltForm.olt_password,
+                  enable_password: editOltForm.enable_password,
+                  snmp_read_community: editOltForm.snmp_read_community.trim(),
+                  snmp_write_community: editOltForm.snmp_write_community.trim(),
+                  snmp_port: Number(editOltForm.snmp_port) || 161,
+                  snmp_traps_enabled: editOltForm.snmp_traps_enabled,
+                  iptv_module: editOltForm.iptv_module,
+                  warning_rx_dbm: Number(editOltForm.warning_rx_dbm),
+                  critical_rx_dbm: Number(editOltForm.critical_rx_dbm),
+                  reject_auth_below_dbm:
+                    parsedRejectBelow !== null && Number.isFinite(parsedRejectBelow)
+                      ? parsedRejectBelow
+                      : null,
+                  ntp_servers: editOltForm.ntp_servers.trim(),
+                  tr069_profile_name: editOltForm.tr069_profile_name,
+                  default_tr069_interface: editOltForm.default_tr069_interface,
+                };
+                onUpdateOltSettings(olt.id, updatedPayload);
+                setTr069ProfileName(editOltForm.tr069_profile_name);
+                setTr069DefaultIf(editOltForm.default_tr069_interface);
                 setShowEditOltModal(false);
               }}
-              className="space-y-3"
+              className="flex min-h-0 flex-1 flex-col"
             >
-              <div>
-                <label className="block font-bold text-slate-200">OLT Name</label>
-                <input
-                  type="text"
-                  value={editOltName}
-                  onChange={(e) => setEditOltName(e.target.value)}
-                  className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-200">OLT IP</label>
-                <input
-                  type="text"
-                  value={editOltIp}
-                  onChange={(e) => setEditOltIp(e.target.value)}
-                  className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-200">
-                    Warning RX (dBm)
-                  </label>
-                  <input
-                    type="number"
-                    value={editWarnRx}
-                    onChange={(e) => setEditWarnRx(Number(e.target.value))}
-                    className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
-                  />
+              <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+                {/* Section 1: Identitas & Hardware OLT */}
+                <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-3.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                    1. Identitas &amp; Hardware OLT
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block font-bold text-slate-200">OLT Name</label>
+                      <input
+                        type="text"
+                        required
+                        value={editOltForm.name}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({ ...prev, name: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">Location / Site</label>
+                      <input
+                        type="text"
+                        value={editOltForm.location}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({ ...prev, location: e.target.value }))
+                        }
+                        placeholder="e.g. POP Lebak / NOC Pusat"
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">Manufacturer</label>
+                      <select
+                        value={editOltForm.manufacturer}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            manufacturer: e.target.value as 'ZTE' | 'Huawei',
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      >
+                        <option value="ZTE">ZTE</option>
+                        <option value="Huawei">Huawei</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Hardware Model / Version
+                      </label>
+                      <input
+                        type="text"
+                        list="olt-hardware-models"
+                        value={editOltForm.hardware_model}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            hardware_model: e.target.value,
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                      <datalist id="olt-hardware-models">
+                        <option value="ZTE-C300" />
+                        <option value="ZTE-C320" />
+                        <option value="ZTE-C600" />
+                        <option value="ZTE-C620" />
+                        <option value="Huawei MA5608T" />
+                        <option value="Huawei MA5800-X7" />
+                      </datalist>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Software / Firmware Version
+                      </label>
+                      <select
+                        value={editOltForm.firmware_version}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            firmware_version: e.target.value as 'V2.1.0' | 'V1.2.5P3',
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      >
+                        <option value="V2.1.0">V2.1.0</option>
+                        <option value="V1.2.5P3">V1.2.5P3</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Supported PON Types
+                      </label>
+                      <select
+                        value={editOltForm.supported_pon_types}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            supported_pon_types: e.target.value,
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      >
+                        <option value="GPON">GPON</option>
+                        <option value="EPON">EPON</option>
+                        <option value="GPON+EPON">GPON+EPON</option>
+                        <option value="XG-PON+GPON">XG-PON+GPON</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block font-bold text-slate-200">
+                        Primary Uplink Interface
+                      </label>
+                      <input
+                        type="text"
+                        value={editOltForm.uplink_interface}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            uplink_interface: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. gei_1/19/3 atau xgei_1/19/1"
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-bold text-slate-200">
-                    Critical RX (dBm)
-                  </label>
-                  <input
-                    type="number"
-                    value={editCritRx}
-                    onChange={(e) => setEditCritRx(Number(e.target.value))}
-                    className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
-                  />
+
+                {/* Section 2: Jaringan, Port & VPN */}
+                <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-3.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                    2. Koneksi Jaringan &amp; VPN
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        OLT IP / Hostname
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editOltForm.ip_address}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({ ...prev, ip_address: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">Protocol</label>
+                      <select
+                        value={editOltForm.protocol}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            protocol: e.target.value as 'TELNET' | 'SSH',
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      >
+                        <option value="TELNET">TELNET</option>
+                        <option value="SSH">SSH</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Telnet TCP Port
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={editOltForm.telnet_port}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            telnet_port: Number(e.target.value),
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">SSH TCP Port</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={editOltForm.ssh_port}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            ssh_port: Number(e.target.value),
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">VPN Tunnel Name</label>
+                      <input
+                        type="text"
+                        value={editOltForm.vpn_name}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({ ...prev, vpn_name: e.target.value }))
+                        }
+                        placeholder="e.g. Direct / VPN-POP-01"
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        VPN Route / Subnet
+                      </label>
+                      <input
+                        type="text"
+                        value={editOltForm.vpn_subnet}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({ ...prev, vpn_subnet: e.target.value }))
+                        }
+                        placeholder="e.g. 10.10.10.0/24"
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Section 3: Kredensial Telnet / CLI */}
+                <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-3.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                    3. Kredensial Telnet / CLI
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Telnet Username
+                      </label>
+                      <input
+                        type="text"
+                        value={editOltForm.olt_username}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            olt_username: e.target.value,
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Telnet Password
+                      </label>
+                      <div className="relative mt-1">
+                        <input
+                          type={showEditTelnetPass ? 'text' : 'password'}
+                          value={editOltForm.olt_password}
+                          onChange={(e) =>
+                            setEditOltForm((prev) => ({
+                              ...prev,
+                              olt_password: e.target.value,
+                            }))
+                          }
+                          placeholder="Kosongkan jika tetap"
+                          className="w-full rounded border border-slate-600 bg-[#1c2536] py-1.5 pl-3 pr-8 font-mono text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditTelnetPass((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-sky-300"
+                        >
+                          {showEditTelnetPass ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Enable Password
+                      </label>
+                      <div className="relative mt-1">
+                        <input
+                          type={showEditEnablePass ? 'text' : 'password'}
+                          value={editOltForm.enable_password}
+                          onChange={(e) =>
+                            setEditOltForm((prev) => ({
+                              ...prev,
+                              enable_password: e.target.value,
+                            }))
+                          }
+                          placeholder="e.g. zxr10"
+                          className="w-full rounded border border-slate-600 bg-[#1c2536] py-1.5 pl-3 pr-8 font-mono text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditEnablePass((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-sky-300"
+                        >
+                          {showEditEnablePass ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Section 4: SNMP & Modul */}
+                <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-3.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                    4. Konfigurasi SNMP &amp; Fitur
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        SNMP Read-Only Community
+                      </label>
+                      <div className="relative mt-1">
+                        <input
+                          type={showEditSnmpRo ? 'text' : 'password'}
+                          value={editOltForm.snmp_read_community}
+                          onChange={(e) =>
+                            setEditOltForm((prev) => ({
+                              ...prev,
+                              snmp_read_community: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded border border-slate-600 bg-[#1c2536] py-1.5 pl-3 pr-8 font-mono text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditSnmpRo((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-sky-300"
+                        >
+                          {showEditSnmpRo ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        SNMP Read-Write Community
+                      </label>
+                      <div className="relative mt-1">
+                        <input
+                          type={showEditSnmpRw ? 'text' : 'password'}
+                          value={editOltForm.snmp_write_community}
+                          onChange={(e) =>
+                            setEditOltForm((prev) => ({
+                              ...prev,
+                              snmp_write_community: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded border border-slate-600 bg-[#1c2536] py-1.5 pl-3 pr-8 font-mono text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditSnmpRw((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-sky-300"
+                        >
+                          {showEditSnmpRw ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        SNMP UDP Port
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={editOltForm.snmp_port}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            snmp_port: Number(e.target.value),
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-4 pt-1">
+                    <label className="flex cursor-pointer items-center gap-2 text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={editOltForm.snmp_traps_enabled}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            snmp_traps_enabled: e.target.checked,
+                          }))
+                        }
+                        className="h-4 w-4 rounded border-slate-600 bg-[#1c2536] accent-sky-500"
+                      />
+                      <span className="font-semibold">SNMP Traps Enabled</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={editOltForm.iptv_module}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            iptv_module: e.target.checked,
+                          }))
+                        }
+                        className="h-4 w-4 rounded border-slate-600 bg-[#1c2536] accent-sky-500"
+                      />
+                      <span className="font-semibold">IPTV Module Enabled</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Section 5: Threshold Sinyal, NTP & TR-069 */}
+                <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-3.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                    5. Threshold Sinyal Optik, NTP &amp; TR-069
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Warning RX (dBm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={editOltForm.warning_rx_dbm}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            warning_rx_dbm: Number(e.target.value),
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Critical RX (dBm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={editOltForm.critical_rx_dbm}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            critical_rx_dbm: Number(e.target.value),
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Reject Auth Below (dBm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={editOltForm.reject_auth_below_dbm}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            reject_auth_below_dbm: e.target.value,
+                          }))
+                        }
+                        placeholder="Kosong = No limit"
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-200">NTP Servers</label>
+                    <input
+                      type="text"
+                      value={editOltForm.ntp_servers}
+                      onChange={(e) =>
+                        setEditOltForm((prev) => ({
+                          ...prev,
+                          ntp_servers: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. 20.101.57.9, 216.239.35.4"
+                      className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        TR-069 Profile
+                      </label>
+                      <select
+                        value={editOltForm.tr069_profile_name}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            tr069_profile_name: e.target.value,
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      >
+                        <option value="">— None —</option>
+                        {db.tr069_profiles.map((p) => (
+                          <option key={p.id} value={p.profile_name}>
+                            {p.profile_name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-200">
+                        Default ONU TR-069 Interface
+                      </label>
+                      <select
+                        value={editOltForm.default_tr069_interface}
+                        onChange={(e) =>
+                          setEditOltForm((prev) => ({
+                            ...prev,
+                            default_tr069_interface: e.target.value,
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 text-white"
+                      >
+                        <option value="Mgmt IP (recommended)">
+                          Mgmt IP (recommended)
+                        </option>
+                        <option value="WAN IP (PPPoE/DHCP)">WAN IP (PPPoE/DHCP)</option>
+                      </select>
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div>
-                <label className="block font-bold text-slate-200">
-                  NTP Servers
-                </label>
-                <input
-                  type="text"
-                  value={editNtp}
-                  onChange={(e) => setEditNtp(e.target.value)}
-                  className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-1.5 font-mono text-white"
-                />
-              </div>
-              <div className="flex justify-end gap-3 border-t border-slate-700 pt-3">
+
+              <div className="flex shrink-0 justify-end gap-3 border-t border-slate-700 bg-[#111722] px-5 py-3">
                 <button
                   type="button"
                   onClick={() => setShowEditOltModal(false)}
-                  className="px-3 py-1.5 text-sky-400"
+                  className="rounded px-3.5 py-2 font-semibold text-sky-400 hover:bg-slate-800"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded bg-[#4caf50] px-4 py-1.5 font-bold text-white"
+                  className="rounded bg-[#4caf50] px-5 py-2 font-bold text-white hover:bg-[#43a047]"
                 >
                   Save OLT Settings
                 </button>
