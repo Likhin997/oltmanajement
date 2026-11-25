@@ -1203,8 +1203,10 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
     void pollOltGraphsLive(targetId, true);
 
     const interval = setInterval(() => {
-      void pollOltGraphsLive(targetId, true);
-    }, 15000);
+      if (document.visibilityState === 'visible') {
+        void pollOltGraphsLive(targetId, true);
+      }
+    }, 30000);
     return () => clearInterval(interval);
   }, [activeView, graphsOltId, selectedOltId]);
 
@@ -3360,28 +3362,28 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
 
   useEffect(() => {
     if (!dbLoaded || db.olts.length === 0) return;
-    // Calm, non-flickering background refresh (15s interval, paused when tab hidden, never resets on tab navigation)
+    // Calm, non-flickering background refresh (30s interval, paused when tab hidden, never floods ZTE VTY sessions)
     const initialPingTimer = setTimeout(() => {
       if (document.visibilityState === 'visible') {
         void pollOltRealtimeStatus();
       }
-    }, 3000);
+    }, 5000);
     const statusInterval = setInterval(() => {
       if (document.visibilityState === 'visible') {
         void pollOltRealtimeStatus();
       }
-    }, 15000);
+    }, 30000);
 
     const initialTeleTimer = setTimeout(() => {
       if (document.visibilityState === 'visible') {
         void pollRealtimeOltTelemetry();
       }
-    }, 2000);
+    }, 2500);
     const intervalTimer = setInterval(() => {
       if (document.visibilityState === 'visible') {
         void pollRealtimeOltTelemetry();
       }
-    }, 15000);
+    }, 30000);
 
     return () => {
       clearTimeout(initialPingTimer);

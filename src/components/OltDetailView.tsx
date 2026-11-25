@@ -236,7 +236,10 @@ Rack Shelf Slot CfgType RealType Port   HardVer SoftVer         Status
       .catch(() => {});
     fetch(`/api/olts/${olt.id}/poll-graphs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Background-Poll': '1',
+      },
     })
       .then((r) => r.json())
       .then((d) => {

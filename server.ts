@@ -1222,6 +1222,62 @@ function hasCliPromptAtEnd(buffer: string): {
   };
 }
 
+// ============================================================================
+// PER-OLT TELNET SESSION MUTEX, COOLDOWN & LOCKOUT CIRCUIT BREAKER
+// Prevents ZTE C300/C320 VTY `max-session` exhaustion and username lockouts!
+// ============================================================================
+const telnetHostQueue = new Map<string, Promise<void>>();
+const telnetHostActive = new Set<string>();
+const telnetHostLastClosedAt = new Map<string, number>();
+const telnetHostAuthBackoff = new Map<
+  string,
+  { untilMs: number; reason: string }
+>();
+const TELNET_MIN_COOLDOWN_MS = 2500;
+const TELNET_AUTH_BACKOFF_MS = 5 * 60 * 1000; // 5 minutes backoff if locked / max-session / auth failed
+const telnetConsecutiveLoginFailures = new Map<string, number>();
+
+const TELNET_LOCKOUT_OR_MAX_SESSION_RE =
+  /(user\s+.*lock(?:ed)?|account\s+.*lock(?:ed)?|is\s+locked|too\s+many\s+(?:users|sessions|connections)|max(?:imum)?[\s_-]*(?:number\s+of\s+)?(?:session|user|vty|login)|exceed(?:ed)?\s+.*(?:session|user|limit|max)|reach(?:ed|es)?\s+.*(?:max|limit|upper)|upper\s+limit|no\s+free\s+vty|all\s+vty.*busy|vty\s+.*(?:full|busy|exhausted)|connection\s+limit|session\s+limit|try\s+again\s+later|blocked)/i;
+const TELNET_AUTH_FAIL_RE =
+  /(authentication\s+failed|login\s+(?:incorrect|failed|rejected)|bad\s+passwords?|access\s+denied|invalid\s+user(?:name)?|wrong\s+password|username\s+or\s+password\s+(?:is\s+)?(?:invalid|incorrect|wrong)|password\s+(?:error|invalid|incorrect))/i;
+
+function getTelnetHostKey(host: string, port: number): string {
+  return `${String(host || '').trim().toLowerCase()}:${Number(port) || 23}`;
+}
+
+function clearTelnetAuthBackoff(host: string, port: number) {
+  const hostKey = getTelnetHostKey(host, port);
+  telnetHostAuthBackoff.delete(hostKey);
+  telnetConsecutiveLoginFailures.delete(hostKey);
+}
+
+function recordTelnetLoginFailureAndMaybeBackoff(
+  host: string,
+  port: number,
+  reason: string
+): boolean {
+  const hostKey = getTelnetHostKey(host, port);
+  const nextCount = (telnetConsecutiveLoginFailures.get(hostKey) || 0) + 1;
+  telnetConsecutiveLoginFailures.set(hostKey, nextCount);
+  if (nextCount >= 2) {
+    tripTelnetAuthBackoff(host, port, reason);
+    return true;
+  }
+  return false;
+}
+
+function tripTelnetAuthBackoff(host: string, port: number, reason: string) {
+  const hostKey = getTelnetHostKey(host, port);
+  telnetHostAuthBackoff.set(hostKey, {
+    untilMs: Date.now() + TELNET_AUTH_BACKOFF_MS,
+    reason,
+  });
+  console.warn(
+    `[OLT Telnet Guard] Tripped 5-min background backoff for ${hostKey}: ${reason}`
+  );
+}
+
 async function executeTelnetSession(params: {
   host: string;
   port: number;
@@ -1230,16 +1286,125 @@ async function executeTelnetSession(params: {
   enablePassword?: string;
   commands: string[];
   timeoutMs?: number;
+  isBackground?: boolean;
 }): Promise<{
   ok: boolean;
   reachable: boolean;
+  skipped?: boolean;
+  authLocked?: boolean;
   output: string;
   commandsExecuted: string[];
   durationMs: number;
   error?: string;
 }> {
   const startTime = Date.now();
+  const portNum = Number(params.port) || 23;
+  const hostKey = getTelnetHostKey(params.host, portNum);
   const normalizedCmds = normalizeCliCommandsForExecution(params.commands);
+
+  // Guard 1: Check lockout/max-session circuit breaker for background polls
+  const backoff = telnetHostAuthBackoff.get(hostKey);
+  if (backoff && Date.now() < backoff.untilMs) {
+    if (params.isBackground) {
+      return {
+        ok: false,
+        reachable: true,
+        skipped: true,
+        authLocked: true,
+        output: '',
+        commandsExecuted: [],
+        durationMs: 0,
+        error: `Telnet paused (cooldown): ${backoff.reason}`,
+      };
+    }
+    // Manual user action explicitly clears backoff so user can retry after fixing credentials/unlocking
+    telnetHostAuthBackoff.delete(hostKey);
+  }
+
+  // Guard 2: If a Telnet session is already running on this OLT, skip background polls instead of piling up VTY logins!
+  if (params.isBackground && telnetHostActive.has(hostKey)) {
+    return {
+      ok: true,
+      reachable: true,
+      skipped: true,
+      output: '',
+      commandsExecuted: [],
+      durationMs: 0,
+    };
+  }
+
+  // Guard 3: Strict per-OLT mutex queue (max 1 concurrent Telnet session per host:port)
+  const prevChain = telnetHostQueue.get(hostKey) || Promise.resolve();
+  let releaseLock!: () => void;
+  const myLock = new Promise<void>((res) => {
+    releaseLock = res;
+  });
+  const nextChain = prevChain.then(() => myLock);
+  telnetHostQueue.set(hostKey, nextChain);
+
+  await prevChain;
+
+  // Re-check backoff & cooldown after acquiring mutex
+  const postWaitBackoff = telnetHostAuthBackoff.get(hostKey);
+  if (params.isBackground && postWaitBackoff && Date.now() < postWaitBackoff.untilMs) {
+    releaseLock();
+    return {
+      ok: false,
+      reachable: true,
+      skipped: true,
+      authLocked: true,
+      output: '',
+      commandsExecuted: [],
+      durationMs: Date.now() - startTime,
+      error: `Telnet paused (cooldown): ${postWaitBackoff.reason}`,
+    };
+  }
+
+  const lastClosed = telnetHostLastClosedAt.get(hostKey) || 0;
+  const waitCooldownMs = TELNET_MIN_COOLDOWN_MS - (Date.now() - lastClosed);
+  if (waitCooldownMs > 0) {
+    await new Promise((r) => setTimeout(r, waitCooldownMs));
+  }
+
+  telnetHostActive.add(hostKey);
+
+  try {
+    return await executeTelnetSessionInner({
+      ...params,
+      port: portNum,
+      normalizedCmds,
+      startTime,
+    });
+  } finally {
+    telnetHostActive.delete(hostKey);
+    telnetHostLastClosedAt.set(hostKey, Date.now());
+    releaseLock();
+    if (telnetHostQueue.get(hostKey) === nextChain) {
+      telnetHostQueue.delete(hostKey);
+    }
+  }
+}
+
+function executeTelnetSessionInner(params: {
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  enablePassword?: string;
+  commands: string[];
+  normalizedCmds: string[];
+  timeoutMs?: number;
+  startTime: number;
+}): Promise<{
+  ok: boolean;
+  reachable: boolean;
+  authLocked?: boolean;
+  output: string;
+  commandsExecuted: string[];
+  durationMs: number;
+  error?: string;
+}> {
+  const { normalizedCmds, startTime } = params;
   const hasHeavyShow = normalizedCmds.some((c) =>
     /^(show\s+running-config|show\s+gpon|show\s+onu|write|wr)/i.test(c)
   );
@@ -1252,6 +1417,7 @@ async function executeTelnetSession(params: {
     let fullOutput = '';
     let stepBuffer = '';
     let settled = false;
+    let tcpConnected = false;
 
     type SessionStage =
       | 'WAIT_USER'
@@ -1259,6 +1425,7 @@ async function executeTelnetSession(params: {
       | 'WAIT_ENABLE_PASS'
       | 'WAIT_PROMPT'
       | 'EXEC_CMDS'
+      | 'LOGGING_OUT'
       | 'DONE';
 
     let stage: SessionStage = 'WAIT_USER';
@@ -1270,9 +1437,18 @@ async function executeTelnetSession(params: {
     let currentPromptMode = '';
     let inConfigTerminal = false;
     let autoReConfigCount = 0;
+    let logoutExitAttempts = 0;
+    let pendingFinishResult: {
+      reachable: boolean;
+      output: string;
+      error?: string;
+      authLocked?: boolean;
+    } | null = null;
     let stepTimer: NodeJS.Timeout | null = null;
     let wakeTimer: NodeJS.Timeout | null = null;
     let promptDebounceTimer: NodeJS.Timeout | null = null;
+    let connectTimer: NodeJS.Timeout | null = null;
+    let logoutTimer: NodeJS.Timeout | null = null;
 
     const clearTimers = () => {
       if (stepTimer) {
@@ -1287,21 +1463,113 @@ async function executeTelnetSession(params: {
         clearTimeout(promptDebounceTimer);
         promptDebounceTimer = null;
       }
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (logoutTimer) {
+        clearTimeout(logoutTimer);
+        logoutTimer = null;
+      }
     };
 
-    const finish = (reachable: boolean, output: string, error?: string) => {
+    const finish = (
+      reachable: boolean,
+      output: string,
+      error?: string,
+      authLocked?: boolean
+    ) => {
       if (settled) return;
       settled = true;
+      stage = 'DONE';
       clearTimers();
-      socket.destroy();
+      try {
+        if (!socket.destroyed) {
+          socket.end();
+          setTimeout(() => {
+            try {
+              if (!socket.destroyed) socket.destroy();
+            } catch {
+              // ignore
+            }
+          }, 120);
+        }
+      } catch {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
       resolve({
         ok: reachable && !error,
         reachable,
+        authLocked,
         output: cleanZteCliText(output),
         commandsExecuted: normalizedCmds,
         durationMs: Date.now() - startTime,
         error,
       });
+    };
+
+    // Cleanly log out of ZTE VTY (`end` + `exit`) so the OLT immediately releases the VTY slot
+    // instead of leaving zombie sessions that fill `max-session` and lock the username!
+    const gracefulLogoutAndFinish = (
+      reachable: boolean,
+      output: string,
+      error?: string
+    ) => {
+      if (settled) return;
+      if (!tcpConnected || socket.destroyed || stage === 'WAIT_USER' || stage === 'WAIT_PASS') {
+        finish(reachable, output, error);
+        return;
+      }
+      if (stage === 'LOGGING_OUT') return;
+
+      stage = 'LOGGING_OUT';
+      pendingFinishResult = { reachable, output, error };
+      if (stepTimer) {
+        clearTimeout(stepTimer);
+        stepTimer = null;
+      }
+      if (promptDebounceTimer) {
+        clearTimeout(promptDebounceTimer);
+        promptDebounceTimer = null;
+      }
+      stepBuffer = '';
+      logoutExitAttempts = 1;
+
+      try {
+        // Send Ctrl+C first when aborting on timeout/error so any stuck pager/command yields back to CLI prompt
+        if (error) {
+          socket.write('\x03');
+        }
+        if (inConfigTerminal || currentPromptMode !== '') {
+          socket.write('end\r\n');
+          setTimeout(() => {
+            if (!settled && !socket.destroyed && stage === 'LOGGING_OUT') {
+              try {
+                socket.write('exit\r\n');
+              } catch {
+                // ignore
+              }
+            }
+          }, 220);
+        } else {
+          socket.write('exit\r\n');
+        }
+      } catch {
+        finish(reachable, output, error);
+        return;
+      }
+
+      // Wait up to 2500ms for OLT to close the VTY cleanly via FIN (resolves immediately on `end`/`close`)
+      logoutTimer = setTimeout(() => {
+        if (!settled && pendingFinishResult) {
+          const r = pendingFinishResult;
+          finish(r.reachable, r.output, r.error, r.authLocked);
+        }
+      }, 2500);
     };
 
     const armCommandWatchdog = (cmd: string) => {
@@ -1334,8 +1602,7 @@ async function executeTelnetSession(params: {
       }
 
       if (cmdIndex >= cmdQueue.length) {
-        stage = 'DONE';
-        setTimeout(() => finish(true, fullOutput), 300);
+        gracefulLogoutAndFinish(true, fullOutput);
         return;
       }
 
@@ -1359,8 +1626,7 @@ async function executeTelnetSession(params: {
       }
 
       if (!nextCmd) {
-        stage = 'DONE';
-        setTimeout(() => finish(true, fullOutput), 300);
+        gracefulLogoutAndFinish(true, fullOutput);
         return;
       }
 
@@ -1423,7 +1689,23 @@ async function executeTelnetSession(params: {
 
     socket.setTimeout(timeout);
 
+    // Fast TCP connect guard (4.5s) so unreachable OLTs fail immediately without waiting 60s
+    connectTimer = setTimeout(() => {
+      if (!tcpConnected && !settled) {
+        finish(
+          false,
+          fullOutput,
+          `TCP connect timed out to ${params.host}:${params.port} (4500ms)`
+        );
+      }
+    }, 4500);
+
     socket.connect(params.port || 23, params.host, () => {
+      tcpConnected = true;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       // Only send a wakeup CRLF if the OLT sends zero text for 3.5s after TCP connect
       wakeTimer = setTimeout(() => {
         if (stage === 'WAIT_USER' && stepBuffer.trim().length === 0 && !settled) {
@@ -1436,8 +1718,64 @@ async function executeTelnetSession(params: {
       const text = handleTelnetIacAndExtractText(socket, rawChunk);
       if (!text) return;
 
+      if (stage === 'LOGGING_OUT') {
+        stepBuffer += text;
+        if (/save.*(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\))/i.test(stepBuffer)) {
+          stepBuffer = '';
+          try {
+            socket.write('no\r\n');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (/(\[yes\/no\]|\(yes\/no\)|\[y\/n\]|\(y\/n\)|confirm)/i.test(stepBuffer)) {
+          stepBuffer = '';
+          try {
+            socket.write('yes\r\n');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const promptCheck = hasCliPromptAtEnd(stepBuffer);
+        if (promptCheck.isPrompt && logoutExitAttempts < 4) {
+          logoutExitAttempts++;
+          stepBuffer = '';
+          try {
+            socket.write(promptCheck.mode ? 'end\r\n' : 'exit\r\n');
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
       fullOutput += text;
       stepBuffer += text;
+
+      // Immediate detection of ZTE account lock / max-session exhaustion during login phases
+      if (
+        stage === 'WAIT_USER' ||
+        stage === 'WAIT_PASS' ||
+        stage === 'WAIT_PROMPT' ||
+        stage === 'WAIT_ENABLE_PASS'
+      ) {
+        if (TELNET_LOCKOUT_OR_MAX_SESSION_RE.test(stepBuffer)) {
+          const msg =
+            'OLT Telnet ditolak: Username terkunci atau max-session VTY penuh. Background polling dijeda 5 menit.';
+          tripTelnetAuthBackoff(params.host, params.port, msg);
+          finish(false, fullOutput, msg, true);
+          return;
+        }
+        if (TELNET_AUTH_FAIL_RE.test(stepBuffer)) {
+          const msg =
+            'OLT Telnet authentication failed (username/password ditolak). Background polling dijeda 5 menit agar user tidak ter-lock.';
+          tripTelnetAuthBackoff(params.host, params.port, msg);
+          finish(false, fullOutput, msg, true);
+          return;
+        }
+      }
 
       // Handle `--More--` paging automatically and reset watchdog timer
       if (/--\s*More\s*--/i.test(stepBuffer)) {
@@ -1491,6 +1829,7 @@ async function executeTelnetSession(params: {
             clearTimeout(wakeTimer);
             wakeTimer = null;
           }
+          clearTelnetAuthBackoff(params.host, params.port);
           if (promptCheck.isUserMode) {
             stepBuffer = '';
             stage = 'WAIT_ENABLE_PASS';
@@ -1511,18 +1850,19 @@ async function executeTelnetSession(params: {
         }
         const promptCheck = hasCliPromptAtEnd(stepBuffer);
         if (promptCheck.isPrompt) {
+          clearTelnetAuthBackoff(params.host, params.port);
           stepBuffer = '';
           stage = 'EXEC_CMDS';
           sendNextCommand();
           return;
         }
       } else if (stage === 'WAIT_PROMPT' || stage === 'WAIT_ENABLE_PASS') {
-        if (
-          /(authentication\s+failed|login\s+incorrect|bad\s+passwords?|access\s+denied)/i.test(
-            stepBuffer
-          )
-        ) {
-          finish(false, fullOutput, 'OLT Telnet authentication failed (invalid username/password)');
+        // If OLT re-prompts Username: after sending password, credentials were rejected — abort immediately so we don't trigger account lock!
+        if (/(username|login|user\s*name)\s*:/i.test(stepBuffer)) {
+          const msg =
+            'OLT Telnet login ditolak (kembali ke prompt Username). Background polling dijeda 5 menit agar user tidak ter-lock.';
+          tripTelnetAuthBackoff(params.host, params.port, msg);
+          finish(false, fullOutput, msg, true);
           return;
         }
         if (stage === 'WAIT_ENABLE_PASS' && /password\s*:/i.test(stepBuffer)) {
@@ -1535,6 +1875,7 @@ async function executeTelnetSession(params: {
         }
         const promptCheck = hasCliPromptAtEnd(stepBuffer);
         if (promptCheck.isPrompt) {
+          clearTelnetAuthBackoff(params.host, params.port);
           if (promptCheck.isUserMode) {
             stepBuffer = '';
             stage = 'WAIT_ENABLE_PASS';
@@ -1577,11 +1918,60 @@ async function executeTelnetSession(params: {
       }
     });
 
-    socket.on('timeout', () => {
+    const handlePrematureSocketClose = (defaultMsg: string) => {
+      if (stage === 'LOGGING_OUT' && pendingFinishResult) {
+        const r = pendingFinishResult;
+        finish(r.reachable, r.output, r.error, r.authLocked);
+        return;
+      }
       if (fullOutput.length > 0 && stage === 'EXEC_CMDS') {
         finish(true, fullOutput);
+        return;
+      }
+      if (settled) return;
+
+      const isLockedOrFull =
+        TELNET_LOCKOUT_OR_MAX_SESSION_RE.test(fullOutput) ||
+        TELNET_AUTH_FAIL_RE.test(fullOutput);
+      const isLoginPhase =
+        tcpConnected &&
+        (stage === 'WAIT_USER' ||
+          stage === 'WAIT_PASS' ||
+          stage === 'WAIT_PROMPT' ||
+          stage === 'WAIT_ENABLE_PASS');
+
+      if (isLockedOrFull) {
+        const msg =
+          'Koneksi ditutup OLT (max-session penuh / user terkunci / auth ditolak). Background polling dijeda 5 menit.';
+        tripTelnetAuthBackoff(params.host, params.port, msg);
+        finish(false, fullOutput, msg, true);
+      } else if (isLoginPhase) {
+        const msg =
+          'OLT menutup sesi saat login (kemungkinan max-session penuh atau user terkunci).';
+        const tripped = recordTelnetLoginFailureAndMaybeBackoff(
+          params.host,
+          params.port,
+          msg
+        );
+        finish(false, fullOutput, msg, tripped);
       } else {
-        finish(
+        finish(false, fullOutput, defaultMsg);
+      }
+    };
+
+    socket.on('end', () => {
+      handlePrematureSocketClose('Koneksi Telnet ditutup oleh OLT.');
+    });
+
+    socket.on('close', () => {
+      handlePrematureSocketClose('Koneksi Telnet tertutup sebelum selesai.');
+    });
+
+    socket.on('timeout', () => {
+      if (fullOutput.length > 0 && stage === 'EXEC_CMDS') {
+        gracefulLogoutAndFinish(true, fullOutput);
+      } else {
+        gracefulLogoutAndFinish(
           false,
           fullOutput,
           `Connection timed out to ${params.host}:${params.port} (${timeout}ms)`
@@ -1590,7 +1980,12 @@ async function executeTelnetSession(params: {
     });
 
     socket.on('error', (err) => {
-      finish(false, fullOutput, err.message);
+      if (stage === 'LOGGING_OUT' && pendingFinishResult) {
+        const r = pendingFinishResult;
+        finish(r.reachable, r.output, r.error, r.authLocked);
+      } else {
+        finish(false, fullOutput, err.message);
+      }
     });
   });
 }
@@ -4374,6 +4769,7 @@ app.post('/api/telnet/exec', async (req, res) => {
     `[OLT Telnet Exec] Connecting to ${olt?.name || targetHost} (${targetHost}:${targetPort}) to run ${cmdList.length} command block(s)...`
   );
 
+  const isBgExec = String(req.headers['x-background-poll'] || '') === '1';
   const result = await executeTelnetSession({
     host: targetHost,
     port: targetPort,
@@ -4381,11 +4777,14 @@ app.post('/api/telnet/exec', async (req, res) => {
     password: targetPass,
     enablePassword: targetEnablePass,
     commands: cmdList,
+    isBackground: isBgExec,
   });
 
-  console.log(
-    `[OLT Telnet Exec] ${olt?.name || targetHost} (${targetHost}:${targetPort}) -> ok=${result.ok}, executed=${result.commandsExecuted.length} cmds in ${result.durationMs}ms${result.error ? ` (error: ${result.error})` : ''}`
-  );
+  if (!result.skipped) {
+    console.log(
+      `[OLT Telnet Exec] ${olt?.name || targetHost} (${targetHost}:${targetPort}) -> ok=${result.ok}, executed=${result.commandsExecuted.length} cmds in ${result.durationMs}ms${result.error ? ` (error: ${result.error})` : ''}`
+    );
+  }
 
   res.json({
     ...result,
@@ -4861,9 +5260,20 @@ function probeOltTcpReachable(
       if (settled) return;
       settled = true;
       try {
-        socket.destroy();
+        socket.end();
+        setTimeout(() => {
+          try {
+            if (!socket.destroyed) socket.destroy();
+          } catch {
+            // ignore
+          }
+        }, 80);
       } catch {
-        // ignore
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
       }
       resolve(ok);
     };
@@ -4957,8 +5367,26 @@ app.post('/api/olts/ping-status', async (req, res) => {
       state.olts.map(async (o) => {
         const currentStatus: 'ONLINE' | 'OFFLINE' =
           o.status === 'OFFLINE' ? 'OFFLINE' : 'ONLINE';
-        // Never open a competing TCP probe while a Telnet session is actively polling this OLT
-        if (oltPollInFlight.has(o.id)) {
+        const hostKey = getTelnetHostKey(o.ip_address, o.telnet_port);
+        const health = oltHealthTracker.get(o.id);
+        const recentlyReachable =
+          health && Date.now() - health.lastReachableAtMs < 65_000;
+        const inAuthBackoff =
+          telnetHostAuthBackoff.has(hostKey) &&
+          Date.now() < (telnetHostAuthBackoff.get(hostKey)?.untilMs || 0);
+
+        // CRITICAL: Never open raw TCP sockets to Telnet port 23 for ONLINE OLTs!
+        // Raw port-23 connects allocate VTY login slots on ZTE C300/C320 without logging out,
+        // filling `max-session` and locking the username. ONLINE OLTs are already health-checked
+        // cleanly by serialized `poll-realtime` Telnet sessions with graceful `exit`.
+        // Only use raw TCP reachability probe when an OLT is currently OFFLINE to detect recovery.
+        if (
+          currentStatus === 'ONLINE' ||
+          oltPollInFlight.has(o.id) ||
+          telnetHostActive.has(hostKey) ||
+          inAuthBackoff ||
+          recentlyReachable
+        ) {
           statuses[o.id] = currentStatus;
           return { id: o.id, status: currentStatus };
         }
@@ -5124,49 +5552,8 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
       }
     }
 
-    // Stabilized TCP reachability check with hysteresis (avoids false-positive offline cascades)
-    const tcpAlive = await probeOltTcpReachable(
-      olt.ip_address,
-      olt.telnet_port,
-      OLT_PROBE_TIMEOUT_MS
-    );
-    if (!tcpAlive) {
-      const latestState = await loadDatabaseState();
-      const currentOltStatus: 'ONLINE' | 'OFFLINE' =
-        olt.status === 'OFFLINE' ? 'OFFLINE' : 'ONLINE';
-      const nextStatus = evaluateOltReachabilityStatus(
-        olt.id,
-        currentOltStatus,
-        false
-      );
-      if (nextStatus === 'OFFLINE') {
-        const cascaded = cascadeOfflineOltsToOnusAndPorts({
-          ...latestState,
-          olts: latestState.olts.map((o) =>
-            o.id === olt.id ? { ...o, status: 'OFFLINE' as const } : o
-          ),
-        });
-        if (olt.status !== 'OFFLINE' || cascaded.mutated) {
-          await saveDatabaseState(cascaded.state);
-        }
-        res.json({
-          ok: false,
-          reachable: false,
-          oltStatus: 'OFFLINE',
-          state: sanitizeStateForClient(cascaded.state, authUser?.role),
-        });
-      } else {
-        // Transient single glitch — keep current state untouched without triggering offline flash!
-        res.json({
-          ok: true,
-          skipped: true,
-          reachable: false,
-          oltStatus: currentOltStatus,
-        });
-      }
-      return;
-    }
-
+    // Go straight to serialized executeTelnetSession (no redundant raw port-23 pre-probe that burns an extra VTY slot!)
+    const isBgPoll = String(req.headers['x-background-poll'] || '') === '1';
     const telnetRes = await executeTelnetSession({
       host: olt.ip_address,
       port: olt.telnet_port,
@@ -5175,7 +5562,30 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
       enablePassword: olt.enable_password,
       commands: cmds,
       timeoutMs: 24000,
+      isBackground: isBgPoll,
     });
+
+    if (telnetRes.skipped) {
+      res.json({
+        ok: true,
+        skipped: true,
+        reachable: true,
+        authLocked: telnetRes.authLocked,
+        error: telnetRes.error,
+      });
+      return;
+    }
+
+    if (telnetRes.authLocked) {
+      // Auth failure / max-session / locked — DO NOT mark OLT offline or wipe ONU states; pause background polling!
+      res.json({
+        ok: false,
+        reachable: true,
+        authLocked: true,
+        error: telnetRes.error,
+      });
+      return;
+    }
 
     if (!telnetRes.reachable || !telnetRes.output.trim()) {
       const latestState = await loadDatabaseState();
@@ -7353,6 +7763,7 @@ app.post('/api/olts/:id/poll-graphs', async (req, res) => {
     );
 
     const cmds = targetIfs.map((ifName) => `show interface ${ifName}`);
+    const isBgGraphs = String(req.headers['x-background-poll'] || '') === '1';
     const telnetRes = await executeTelnetSession({
       host: olt.ip_address,
       port: olt.telnet_port,
@@ -7361,10 +7772,23 @@ app.post('/api/olts/:id/poll-graphs', async (req, res) => {
       enablePassword: olt.enable_password,
       commands: cmds,
       timeoutMs: 16000,
+      isBackground: isBgGraphs,
     });
 
     const nowMs = Date.now();
     const liveMap = new Map<string, { downMbps: number; upMbps: number }>();
+
+    if (telnetRes.skipped || telnetRes.authLocked) {
+      res.json({
+        ok: !telnetRes.authLocked,
+        skipped: Boolean(telnetRes.skipped),
+        reachable: telnetRes.reachable,
+        authLocked: Boolean(telnetRes.authLocked),
+        error: telnetRes.error,
+        ...buildFullOltGraphsPayload(state, olt.id, liveMap),
+      });
+      return;
+    }
 
     if (telnetRes.reachable && telnetRes.output) {
       const parsedMap = parseZteMultiInterfaceTraffic(telnetRes.output);
@@ -7563,6 +7987,7 @@ app.post(
       let telnetError: string | undefined;
 
       if (!rawOutput) {
+        const isBgUncfg = String(req.headers['x-background-poll'] || '') === '1';
         const telnetRes = await executeTelnetSession({
           host: olt.ip_address,
           port: olt.telnet_port,
@@ -7571,10 +7996,24 @@ app.post(
           enablePassword: olt.enable_password,
           commands: ['show gpon onu uncfg'],
           timeoutMs: 12000,
+          isBackground: isBgUncfg,
         });
         telnetReachable = telnetRes.reachable;
         rawOutput = telnetRes.output;
         telnetError = telnetRes.error;
+
+        if (telnetRes.authLocked) {
+          res.json({
+            ok: false,
+            telnetReachable: true,
+            authLocked: true,
+            discoveredCount: 0,
+            discovered: [],
+            rawOutput,
+            error: telnetError,
+          });
+          return;
+        }
 
         if (!telnetRes.reachable) {
           const evalStatus = evaluateOltReachabilityStatus(
