@@ -4,10 +4,30 @@ export const LEGACY_AUTH_USER_ID_KEY = 'smartolt_auth_session_user_id';
 export const IDLE_SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes inactivity timeout
 export const IDLE_WARNING_THRESHOLD_MS = 2 * 60 * 1000; // Warn 2 minutes before auto-logout
 
-// Immediately purge any legacy unverified user ID from localStorage
+// Hold Bearer session token strictly in JS memory (never in localStorage/sessionStorage)
+let activeSessionToken = '';
+
+export function setActiveSessionToken(token: string): void {
+  activeSessionToken = String(token || '').trim();
+}
+
+export function clearActiveSessionToken(): void {
+  activeSessionToken = '';
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(AUTH_SESSION_TOKEN_KEY);
+      window.localStorage.removeItem(LEGACY_AUTH_USER_ID_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// Immediately purge any legacy unverified user ID or web-storage token on boot
 try {
   if (typeof window !== 'undefined') {
     window.localStorage.removeItem(LEGACY_AUTH_USER_ID_KEY);
+    window.sessionStorage.removeItem(AUTH_SESSION_TOKEN_KEY);
   }
 } catch {
   // ignore
@@ -73,15 +93,12 @@ export async function apiFetch(
   let nextInit = init;
 
   if (isApiCall) {
-    let token = '';
-    try {
-      token = window.sessionStorage.getItem(AUTH_SESSION_TOKEN_KEY) || '';
-    } catch {
-      // ignore
-    }
     const headers = new Headers(init?.headers || {});
-    if (token && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${token}`);
+    if (activeSessionToken && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${activeSessionToken}`);
+    }
+    if (!headers.has('X-Requested-With')) {
+      headers.set('X-Requested-With', 'SmartOLT-UI');
     }
     nextInit = {
       ...init,

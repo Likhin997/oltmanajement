@@ -418,7 +418,7 @@ Rack Shelf Slot CfgType RealType Port   HardVer SoftVer         Status
   // Helper to parse which VLAN IDs are currently tagged on an UplinkPortRecord
   const parseTaggedVlanNumbers = (taggedStr: string): number[] => {
     const raw = taggedStr.replace(/^(Hybrid|Trunk|Access):\s*/i, '').trim();
-    if (!raw) return [];
+    if (!raw || /^none$/i.test(raw)) return [];
     const nums = new Set<number>();
     for (const part of raw.split(',')) {
       const p = part.trim();
@@ -1806,13 +1806,13 @@ ${oltVlans
                         <button
                           type="button"
                           onClick={() => handleOpenConfigureUplink(u)}
-                          className="rounded border border-sky-500/40 bg-sky-950/50 px-2 py-1 font-mono text-xs font-semibold text-sky-300 hover:bg-sky-900/60"
+                          className="max-w-[260px] whitespace-normal break-words rounded border border-sky-500/40 bg-sky-950/50 px-2 py-1 text-left font-mono text-xs font-semibold text-sky-300 hover:bg-sky-900/60"
                           title="Click to Tag / Untag VLANs on this Uplink port"
                         >
                           {u.tagged_vlans}
                         </button>
                       ) : (
-                        <span className="rounded border border-sky-500/30 bg-sky-950/40 px-2 py-1 font-mono text-xs font-semibold text-sky-300">
+                        <span className="inline-block max-w-[260px] whitespace-normal break-words rounded border border-sky-500/30 bg-sky-950/40 px-2 py-1 text-left font-mono text-xs font-semibold text-sky-300">
                           {u.tagged_vlans}
                         </span>
                       )}

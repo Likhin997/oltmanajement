@@ -2201,8 +2201,10 @@ export interface ParsedRunningConfigSummary {
   }[];
   uplinks: {
     name: string;
+    description?: string;
     pvidUntag: number;
     taggedVlans: string;
+    portMode?: 'Hybrid' | 'Trunk' | 'Access';
     speed: string;
     adminState: 'Enabled' | 'Disabled';
   }[];
@@ -2349,7 +2351,7 @@ export function parseZteRunningConfig(rawInputConfig: string): ParsedRunningConf
   // 3. Parse `interface gpon-olt_1/x/y` for ONU registrations
   // Note: Only terminate on top-level block boundaries (`!`, `end`, `interface gpon-...`, `pon-onu-mng`)
   const oltBlockRegex =
-    /interface\s+gpon-olt_(\d+)\/(\d+)\/(\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+(?:gpon-olt|gpon-onu|x?gei|smartgroup|vlan|null|loopback)|^\s*pon-onu-mng\s+|$)/gim;
+    /^[ \t]*interface\s+gpon-olt_(\d+)\/(\d+)\/(\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+(?:gpon-olt|gpon-onu|x?gei|smartgroup|vlan|null|loopback)|^\s*pon-onu-mng\s+|(?![\s\S]))/gim;
   let ob: RegExpExecArray | null;
   while ((ob = oltBlockRegex.exec(rawConfig)) !== null) {
     const board = parseInt(ob[2], 10);
@@ -2423,7 +2425,7 @@ export function parseZteRunningConfig(rawInputConfig: string): ParsedRunningConf
 
   // 4. Parse `interface gpon-onu_1/x/y:z` (also auto-create entry if oltBlock was not in snippet)
   const onuIfRegex =
-    /interface\s+gpon-onu_(\d+)\/(\d+)\/(\d+):(\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+(?:gpon-olt|gpon-onu|x?gei|smartgroup|vlan|null|loopback)|^\s*pon-onu-mng\s+|$)/gim;
+    /^[ \t]*interface\s+gpon-onu_(\d+)\/(\d+)\/(\d+):(\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+(?:gpon-olt|gpon-onu|x?gei|smartgroup|vlan|null|loopback)|^\s*pon-onu-mng\s+|(?![\s\S]))/gim;
   let oib: RegExpExecArray | null;
   while ((oib = onuIfRegex.exec(rawConfig)) !== null) {
     const board = parseInt(oib[2], 10);
@@ -2481,7 +2483,7 @@ export function parseZteRunningConfig(rawInputConfig: string): ParsedRunningConf
   // IMPORTANT: Do NOT terminate on `interface eth` or `interface wifi` inside `pon-onu-mng`,
   // and do NOT terminate on `end-src-ip`!
   const mngRegex =
-    /pon-onu-mng\s+gpon-onu_(\d+)\/(\d+)\/(\d+):(\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+(?:gpon-olt|gpon-onu|x?gei|smartgroup|vlan|null|loopback)|^\s*pon-onu-mng\s+|$)/gim;
+    /^[ \t]*pon-onu-mng\s+gpon-onu_(\d+)\/(\d+)\/(\d+):(\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+(?:gpon-olt|gpon-onu|x?gei|smartgroup|vlan|null|loopback)|^\s*pon-onu-mng\s+|(?![\s\S]))/gim;
   let mb: RegExpExecArray | null;
   while ((mb = mngRegex.exec(rawConfig)) !== null) {
     const board = parseInt(mb[2], 10);
@@ -2600,27 +2602,216 @@ export function parseZteRunningConfig(rawInputConfig: string): ParsedRunningConf
     }
   }
 
-  // 6. Parse Uplink interfaces (`xgei_1/19/1`, `gei_1/19/3`, etc.)
+  // 6. Parse Uplink interfaces (`xgei_1/19/1`, `gei_1/19/3`, `smartgroup1`, etc.)
+  // Merges multiple split `interface <uplink>` blocks across `show running-config`,
+  // `show running-config interface <uplink>`, and `show vlan port <uplink>`, and collects
+  // ALL `switchport vlan ... tag` / `switchport trunk vlan ...` lines per port.
+  const formatCompactVlanIds = (ids: number[]): string => {
+    const sorted = Array.from(new Set(ids.filter((v) => !isNaN(v) && v >= 1 && v <= 4094))).sort(
+      (a, b) => a - b
+    );
+    if (sorted.length === 0) return 'none';
+    const parts: string[] = [];
+    let rangeStart = sorted[0];
+    let rangePrev = sorted[0];
+    for (let i = 1; i <= sorted.length; i++) {
+      const cur = sorted[i];
+      if (cur === rangePrev + 1) {
+        rangePrev = cur;
+      } else {
+        if (rangePrev - rangeStart >= 2) {
+          parts.push(`${rangeStart}-${rangePrev}`);
+        } else if (rangePrev > rangeStart) {
+          parts.push(String(rangeStart), String(rangePrev));
+        } else {
+          parts.push(String(rangeStart));
+        }
+        rangeStart = cur;
+        rangePrev = cur;
+      }
+    }
+    return parts.join(',');
+  };
+
+  interface UplinkAcc {
+    name: string;
+    description: string;
+    portMode: 'Hybrid' | 'Trunk' | 'Access';
+    hasExplicitMode: boolean;
+    pvidUntag: number;
+    hasExplicitPvid: boolean;
+    taggedVlanSet: Set<number>;
+    speed: string;
+    hasExplicitSpeed: boolean;
+    adminState: 'Enabled' | 'Disabled';
+    hasExplicitAdmin: boolean;
+  }
+  const uplinkMap = new Map<string, UplinkAcc>();
+
+  const getOrCreateUplinkAcc = (ifName: string): UplinkAcc => {
+    const key = ifName.toLowerCase();
+    let acc = uplinkMap.get(key);
+    if (!acc) {
+      acc = {
+        name: ifName,
+        description: '',
+        portMode: 'Hybrid',
+        hasExplicitMode: false,
+        pvidUntag: 1,
+        hasExplicitPvid: false,
+        taggedVlanSet: new Set<number>(),
+        speed: key.startsWith('xgei') ? 'Forced 10G-FullD' : 'Auto',
+        hasExplicitSpeed: false,
+        adminState: 'Enabled',
+        hasExplicitAdmin: false,
+      };
+      uplinkMap.set(key, acc);
+    }
+    return acc;
+  };
+
+  // 6a. Parse top-level `interface xgei_...` / `gei_...` / `smartgroup...` blocks (anchored to line start)
   const uplinkRegex =
-    /interface\s+((?:x?gei)_\d+\/\d+\/\d+)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+|$)/gim;
+    /^[ \t]*interface\s+((?:x?gei)_\d+\/\d+\/\d+|smartgroup\d+)([^\r\n]*)([\s\S]*?)(?=^\s*!\s*$|^\s*end\s*$|^\s*interface\s+|^\s*[\w.-]+#\s*|(?![\s\S]))/gim;
   let ub: RegExpExecArray | null;
   while ((ub = uplinkRegex.exec(rawConfig)) !== null) {
     const name = ub[1].trim();
-    const body = ub[2];
-    const pvidM = body.match(/switchport\s+default\s+vlan\s+(\d+)/);
-    const tagM = body.match(/switchport\s+vlan\s+([^\r\n]+?)\s+tag/);
-    const isShutdown = /^\s*shutdown\b/m.test(body) && !/^\s*no\s+shutdown\b/m.test(body);
-    if (tagM) {
-      for (const tv of expandVlanSpecToNumbers(tagM[1].trim())) {
+    const trailingHeader = (ub[2] || '').trim();
+    // Skip subinterfaces like `xgei_1/19/1.100`
+    if (trailingHeader.startsWith('.')) continue;
+    const body = ub[3] || '';
+    const acc = getOrCreateUplinkAcc(name);
+
+    const descM = body.match(/^\s*description\s+([^\r\n]+)/im);
+    if (descM) {
+      const cleanedDesc = descM[1].trim().replace(/^["']|["']$/g, '').trim();
+      if (cleanedDesc) acc.description = cleanedDesc;
+    }
+
+    const modeM = body.match(/^\s*switchport\s+mode\s+(hybrid|trunk|access)\b/im);
+    if (modeM) {
+      const mLower = modeM[1].toLowerCase();
+      acc.portMode = mLower === 'trunk' ? 'Trunk' : mLower === 'access' ? 'Access' : 'Hybrid';
+      acc.hasExplicitMode = true;
+    }
+
+    const pvidM = body.match(/^\s*switchport\s+(?:default|access|native)\s+vlan\s+(\d+)\b/im);
+    if (pvidM) {
+      const pvidVal = parseInt(pvidM[1], 10);
+      if (!isNaN(pvidVal) && pvidVal >= 1 && pvidVal <= 4094) {
+        acc.pvidUntag = pvidVal;
+        acc.hasExplicitPvid = true;
+      }
+    }
+
+    // Collect EVERY `switchport vlan <list> tag` line (supports multiple lines per interface!)
+    const tagLineRegex = /^\s*switchport\s+vlan\s+([^\r\n]+?)\s+tag\b/gim;
+    let tm: RegExpExecArray | null;
+    while ((tm = tagLineRegex.exec(body)) !== null) {
+      for (const tv of expandVlanSpecToNumbers(tm[1].trim())) {
+        acc.taggedVlanSet.add(tv);
         if (!vlansMap.has(tv)) vlansMap.set(tv, `VLAN_${tv}`);
       }
     }
+
+    // Also support `switchport trunk vlan <list>` / `switchport trunk allowed vlan [add] <list>`
+    const trunkLineRegex =
+      /^\s*switchport\s+trunk\s+(?:allowed\s+)?vlan\s+(?:add\s+)?([^\r\n]+)/gim;
+    let trm: RegExpExecArray | null;
+    while ((trm = trunkLineRegex.exec(body)) !== null) {
+      if (!acc.hasExplicitMode) acc.portMode = 'Trunk';
+      for (const tv of expandVlanSpecToNumbers(trm[1].trim())) {
+        acc.taggedVlanSet.add(tv);
+        if (!vlansMap.has(tv)) vlansMap.set(tv, `VLAN_${tv}`);
+      }
+    }
+
+    // Also check `switchport vlan <id> untag` if no explicit `switchport default vlan` was found
+    const untagM = body.match(/^\s*switchport\s+vlan\s+(\d+)\s+untag\b/im);
+    if (untagM && !acc.hasExplicitPvid) {
+      const uVal = parseInt(untagM[1], 10);
+      if (!isNaN(uVal) && uVal >= 1 && uVal <= 4094) {
+        acc.pvidUntag = uVal;
+        acc.hasExplicitPvid = true;
+      }
+    }
+
+    // Admin state
+    if (/^\s*no\s+shutdown\b/im.test(body)) {
+      acc.adminState = 'Enabled';
+      acc.hasExplicitAdmin = true;
+    } else if (/^\s*shutdown\b/im.test(body)) {
+      acc.adminState = 'Disabled';
+      acc.hasExplicitAdmin = true;
+    }
+
+    // Negotiation & speed
+    const speedM = body.match(/^\s*speed\s+(\d+)\b/im);
+    const noNegAuto = /^\s*no\s+negotiation\s+auto\b/im.test(body);
+    const negAuto = /^\s*negotiation\s+auto\b/im.test(body);
+    if (speedM && noNegAuto) {
+      const spd = parseInt(speedM[1], 10);
+      acc.speed = spd >= 10000 ? 'Forced 10G-FullD' : spd >= 1000 ? 'Forced 1G-FullD' : `Forced ${spd}M`;
+      acc.hasExplicitSpeed = true;
+    } else if (negAuto && !acc.hasExplicitSpeed) {
+      acc.speed = 'Auto';
+      acc.hasExplicitSpeed = true;
+    }
+  }
+
+  // 6b. Also parse `show vlan port <xgei_...|gei_...|smartgroup...>` output if present
+  const showVlanPortRegex =
+    /show\s+vlan\s+port\s+((?:x?gei)_\d+\/\d+\/\d+|smartgroup\d+)([\s\S]*?)(?=^\s*[\w.-]+#\s*|show\s+vlan\s+port\s+|show\s+running-config\s+|(?![\s\S]))/gim;
+  let svp: RegExpExecArray | null;
+  while ((svp = showVlanPortRegex.exec(rawConfig)) !== null) {
+    const name = svp[1].trim();
+    const block = svp[2] || '';
+    if (!/(?:PortMode|Port\s+mode|Tagged\s*Vlan|Pvid)/i.test(block)) continue;
+    const acc = getOrCreateUplinkAcc(name);
+
+    const pmM = block.match(/(?:PortMode|Port\s+mode)\s*:\s*(hybrid|trunk|access)/i);
+    if (pmM && !acc.hasExplicitMode) {
+      const mLower = pmM[1].toLowerCase();
+      acc.portMode = mLower === 'trunk' ? 'Trunk' : mLower === 'access' ? 'Access' : 'Hybrid';
+      acc.hasExplicitMode = true;
+    }
+    const pvM = block.match(/Pvid\s*:\s*(\d+)/i);
+    if (pvM && !acc.hasExplicitPvid) {
+      const pv = parseInt(pvM[1], 10);
+      if (!isNaN(pv) && pv >= 1 && pv <= 4094) {
+        acc.pvidUntag = pv;
+        acc.hasExplicitPvid = true;
+      }
+    }
+    // Capture multi-line TaggedVlan / Tagged Vlan block until next label or prompt
+    const tvM = block.match(
+      /Tagged\s*Vlan\s*:\s*([\s\S]*?)(?=\r?\n\s*(?:Untagged|Port|Pvid|In\s+Vlan|[\w.-]+#)|$)/i
+    );
+    if (tvM) {
+      const rawTagSpec = tvM[1].replace(/\r?\n/g, ',').trim();
+      if (rawTagSpec && !/^none$/i.test(rawTagSpec)) {
+        for (const tv of expandVlanSpecToNumbers(rawTagSpec)) {
+          acc.taggedVlanSet.add(tv);
+          if (!vlansMap.has(tv)) vlansMap.set(tv, `VLAN_${tv}`);
+        }
+      }
+    }
+  }
+
+  for (const acc of uplinkMap.values()) {
+    const taggedListStr = formatCompactVlanIds(Array.from(acc.taggedVlanSet));
+    const formattedTagged =
+      acc.portMode === 'Access'
+        ? `Access: untag ${acc.pvidUntag}`
+        : `${acc.portMode}: ${taggedListStr}`;
     uplinks.push({
-      name,
-      pvidUntag: pvidM ? parseInt(pvidM[1], 10) : 41,
-      taggedVlans: `Hybrid: ${tagM ? tagM[1].trim() : '102'}`,
-      speed: name.startsWith('xgei') ? 'Forced 10G-FullD' : 'Auto',
-      adminState: isShutdown ? 'Disabled' : 'Enabled',
+      name: acc.name,
+      description: acc.description || undefined,
+      pvidUntag: acc.pvidUntag,
+      taggedVlans: formattedTagged,
+      portMode: acc.portMode,
+      speed: acc.speed,
+      adminState: acc.adminState,
     });
   }
 

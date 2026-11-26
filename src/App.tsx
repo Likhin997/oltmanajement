@@ -92,8 +92,6 @@ import {
 } from 'lucide-react';
 
 import {
-  AUTH_SESSION_TOKEN_KEY,
-  LEGACY_AUTH_USER_ID_KEY,
   IDLE_SESSION_TIMEOUT_MS,
   IDLE_WARNING_THRESHOLD_MS,
   readLastActivityTimestamp,
@@ -101,6 +99,8 @@ import {
   clearLastActivityTimestamp,
   formatRemainingIdleTime,
   setOnUnauthorizedHandler,
+  setActiveSessionToken,
+  clearActiveSessionToken,
   apiFetch as fetch,
 } from './services/authSession';
 import {
@@ -330,6 +330,11 @@ export default function App() {
 
     return {
       ...incoming,
+      // CRITICAL: Never wipe out prev.users when background OLT polls return sanitized state
+      users:
+        Array.isArray(incoming.users) && incoming.users.length > 0
+          ? incoming.users
+          : prev.users,
       zones: mergeByIdPreferPrev(prev.zones, incoming.zones),
       sectors: mergeByIdPreferPrev(prev.sectors, incoming.sectors),
       odbs: mergeByIdPreferPrev(prev.odbs, incoming.odbs),
@@ -363,11 +368,7 @@ export default function App() {
   // 1. Verify Server Session on mount before allowing access to main application
   useEffect(() => {
     let mounted = true;
-    try {
-      window.localStorage.removeItem(LEGACY_AUTH_USER_ID_KEY);
-    } catch {
-      // ignore
-    }
+    clearActiveSessionToken();
 
     fetch('/api/auth/session')
       .then(async (r) => {
@@ -387,11 +388,7 @@ export default function App() {
             // ignore
           }
           clearLastActivityTimestamp();
-          try {
-            window.sessionStorage.removeItem(AUTH_SESSION_TOKEN_KEY);
-          } catch {
-            // ignore
-          }
+          clearActiveSessionToken();
           setAuthenticatedUser(null);
           setLoggedInUserId(null);
           setSessionTokenId(null);
@@ -418,11 +415,7 @@ export default function App() {
           await loadAuthorizedDatabaseState();
         } else {
           clearLastActivityTimestamp();
-          try {
-            window.sessionStorage.removeItem(AUTH_SESSION_TOKEN_KEY);
-          } catch {
-            // ignore
-          }
+          clearActiveSessionToken();
           setAuthenticatedUser(null);
           setLoggedInUserId(null);
           setSessionTokenId(null);
@@ -476,6 +469,26 @@ export default function App() {
         return r.json();
       })
       .then((data) => {
+        if (
+          isUserMut &&
+          data &&
+          data.state &&
+          Array.isArray(data.state.users) &&
+          data.state.users.length > 0
+        ) {
+          // Immediately replace any plaintext password in client memory with server-sanitized masked users
+          const hasUnmaskedPwd = (db.users || []).some(
+            (u) => u.password && u.password !== '••••••••'
+          );
+          if (hasUnmaskedPwd) {
+            skipNextServerSyncRef.current = true;
+            setDb((prev) => ({
+              ...prev,
+              users: data.state.users,
+            }));
+          }
+          return;
+        }
         if (
           !isUserMut &&
           Date.now() - lastUserMutationAtRef.current > 5000 &&
@@ -1330,16 +1343,30 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
   const appUsers: AppUserRecord[] =
     Array.isArray(db.users) && db.users.length > 0
       ? db.users
-      : DEFAULT_APP_USERS;
+      : authenticatedUser
+        ? [authenticatedUser]
+        : [];
+
+  // CRITICAL SECURITY INVARIANT:
+  // `currentUser` MUST ALWAYS come from server-verified `authenticatedUser` (never fall back
+  // to hardcoded `DEFAULT_APP_USERS`, which would escalate a non-ADMIN user whose ID matches 1/2!).
+  const matchedDbSelf =
+    authenticatedUser && Array.isArray(db.users)
+      ? db.users.find(
+          (u) =>
+            u.id === authenticatedUser.id &&
+            u.username === authenticatedUser.username &&
+            u.role === authenticatedUser.role &&
+            u.is_active
+        )
+      : null;
 
   const currentUser: AppUserRecord | null =
-    loggedInUserId !== null
-      ? appUsers.find((u) => u.id === loggedInUserId && u.is_active) ||
-        (authenticatedUser &&
-        authenticatedUser.id === loggedInUserId &&
-        authenticatedUser.is_active
-          ? authenticatedUser
-          : null)
+    loggedInUserId !== null &&
+    authenticatedUser &&
+    authenticatedUser.id === loggedInUserId &&
+    authenticatedUser.is_active
+      ? matchedDbSelf || authenticatedUser
       : null;
 
   const isAdminUser = currentUser?.role === 'ADMIN';
@@ -1347,12 +1374,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
 
   const forceClientLogout = (reasonMsg?: string) => {
     clearLastActivityTimestamp();
-    try {
-      window.sessionStorage.removeItem(AUTH_SESSION_TOKEN_KEY);
-      window.localStorage.removeItem(LEGACY_AUTH_USER_ID_KEY);
-    } catch {
-      // Ignore
-    }
+    clearActiveSessionToken();
     setIdleRemainingMs(IDLE_SESSION_TIMEOUT_MS);
     setAuthenticatedUser(null);
     setLoggedInUserId(null);
@@ -1503,6 +1525,11 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
             forceClientLogout(
               'Sesi login Anda tidak lagi aktif. Silakan login kembali.'
             );
+          } else if (data.user.id !== loggedInUserId) {
+            // Guard: Never silently switch accounts/roles if another tab overwrote the cookie
+            forceClientLogout(
+              'Sesi akun telah berubah di tab lain. Silakan login kembali.'
+            );
           } else {
             setAuthenticatedUser(data.user);
             setSessionTokenId(data.sessionId || null);
@@ -1548,12 +1575,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
         return;
       }
 
-      try {
-        window.sessionStorage.setItem(AUTH_SESSION_TOKEN_KEY, data.token);
-        window.localStorage.removeItem(LEGACY_AUTH_USER_ID_KEY);
-      } catch {
-        // Ignore
-      }
+      setActiveSessionToken(data.token);
       const now = touchUserActivityTimestamp();
       lastKeepaliveSentAtRef.current = now;
       setIdleRemainingMs(IDLE_SESSION_TIMEOUT_MS);
@@ -1665,11 +1687,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
         showToast(data?.error || 'Gagal beralih sesi user.');
         return;
       }
-      try {
-        window.sessionStorage.setItem(AUTH_SESSION_TOKEN_KEY, data.token);
-      } catch {
-        // Ignore
-      }
+      setActiveSessionToken(data.token);
       const now = touchUserActivityTimestamp();
       lastKeepaliveSentAtRef.current = now;
       setIdleRemainingMs(IDLE_SESSION_TIMEOUT_MS);
@@ -10391,7 +10409,8 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                                       setUserFormUsername(u.username);
                                       setUserFormFullName(u.full_name);
                                       setUserFormEmail(u.email);
-                                      setUserFormPassword(u.password);
+                                      // NEVER pre-fill masked dots ('••••••••') into password input — leave empty unless Admin explicitly changes password
+                                      setUserFormPassword('');
                                       setUserFormRole(u.role);
                                       setUserFormActive(u.is_active);
                                       setUserFormAllOlts(u.access_all_olts);
@@ -10478,13 +10497,39 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                             .toLowerCase();
                           const nowWib = formatJakartaDateTime();
 
+                          // Prevent duplicate username collisions
+                          const duplicateUser = appUsers.find(
+                            (u) =>
+                              u.username.toLowerCase() === cleanUsername &&
+                              (!editingUser || u.id !== editingUser.id)
+                          );
+                          if (duplicateUser) {
+                            showToast(
+                              `⚠ Username "${cleanUsername}" sudah digunakan oleh user lain.`
+                            );
+                            return;
+                          }
+
                           if (editingUser) {
+                            const isEditingSelf = editingUser.id === currentUser.id;
+                            const trimmedPwd = userFormPassword.trim();
+                            const isUnchangedMask =
+                              !trimmedPwd ||
+                              /^[•*]+$/.test(trimmedPwd) ||
+                              userFormPassword.includes('•');
+                            const nextPwdPayload = isUnchangedMask
+                              ? '••••••••'
+                              : userFormPassword;
+                            const nextIsActive = isEditingSelf ? true : userFormActive;
+                            const nextRole = isEditingSelf ? editingUser.role : userFormRole;
+
+                            nextSyncIsUserMutationRef.current = true;
                             setDb((prev) => {
                               const currentList =
                                 Array.isArray(prev.users) &&
                                 prev.users.length > 0
                                   ? prev.users
-                                  : DEFAULT_APP_USERS;
+                                  : appUsers;
                               return {
                                 ...prev,
                                 users: currentList.map((u) =>
@@ -10498,10 +10543,9 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                                         email:
                                           userFormEmail.trim() ||
                                           `${cleanUsername}@jetcybernet.id`,
-                                        password:
-                                          userFormPassword || u.password,
-                                        role: userFormRole,
-                                        is_active: userFormActive,
+                                        password: nextPwdPayload,
+                                        role: nextRole,
+                                        is_active: nextIsActive,
                                         access_all_olts: userFormAllOlts,
                                         allowed_olt_ids: userFormOltIds,
                                         access_all_zones: userFormAllZones,
@@ -10514,10 +10558,34 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                                 ),
                               };
                             });
+                            if (isEditingSelf && authenticatedUser) {
+                              setAuthenticatedUser({
+                                ...authenticatedUser,
+                                username: cleanUsername,
+                                full_name:
+                                  userFormFullName.trim() || cleanUsername,
+                                email:
+                                  userFormEmail.trim() ||
+                                  `${cleanUsername}@jetcybernet.id`,
+                                role: nextRole,
+                                is_active: true,
+                                access_all_olts: userFormAllOlts,
+                                allowed_olt_ids: userFormOltIds,
+                                access_all_zones: userFormAllZones,
+                                allowed_zone_ids: userFormZoneIds,
+                                access_all_rks: userFormAllRks,
+                                allowed_sector_ids: userFormSectorIds,
+                                allowed_odb_ids: userFormOdbIds,
+                              });
+                            }
                             showToast(
-                              `✓ Hak akses OLT, Zone & RK untuk user "${cleanUsername}" berhasil diperbarui!`
+                              `✓ Data & hak akses user "${cleanUsername}" berhasil diperbarui!`
                             );
                           } else {
+                            if (!userFormPassword.trim()) {
+                              showToast('⚠ Password wajib diisi untuk user baru.');
+                              return;
+                            }
                             const nextId =
                               Math.max(0, ...appUsers.map((u) => u.id)) + 1;
                             const newUser: AppUserRecord = {
@@ -10528,7 +10596,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                               email:
                                 userFormEmail.trim() ||
                                 `${cleanUsername}@jetcybernet.id`,
-                              password: userFormPassword || 'jetcyber123',
+                              password: userFormPassword,
                               role: userFormRole,
                               is_active: userFormActive,
                               access_all_olts: userFormAllOlts,
@@ -10541,12 +10609,13 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                               last_login_at: null,
                               created_at: `${nowWib} WIB`,
                             };
+                            nextSyncIsUserMutationRef.current = true;
                             setDb((prev) => {
                               const currentList =
                                 Array.isArray(prev.users) &&
                                 prev.users.length > 0
                                   ? prev.users
-                                  : DEFAULT_APP_USERS;
+                                  : appUsers;
                               return {
                                 ...prev,
                                 users: [...currentList, newUser],
@@ -10556,6 +10625,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                               `✓ User "${cleanUsername}" berhasil ditambahkan beserta hak akses OLT, Zone & RK!`
                             );
                           }
+                          setUserFormPassword('');
                           setShowUserModal(false);
                         }}
                         className="space-y-4"
@@ -10609,17 +10679,28 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                           <div>
                             <label className="block font-bold text-slate-200">
-                              Password *
+                              {editingUser ? 'Password Baru (Opsional)' : 'Password *'}
                             </label>
                             <input
-                              type="text"
-                              required
+                              type="password"
+                              autoComplete="new-password"
+                              required={!editingUser}
                               value={userFormPassword}
                               onChange={(e) =>
                                 setUserFormPassword(e.target.value)
                               }
+                              placeholder={
+                                editingUser
+                                  ? 'Kosongkan jika tetap'
+                                  : 'Masukkan password'
+                              }
                               className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-2 font-mono text-emerald-300"
                             />
+                            {editingUser && (
+                              <p className="mt-1 text-[10px] text-slate-400">
+                                Kosongkan agar password lama tetap dipakai.
+                              </p>
+                            )}
                           </div>
                           <div>
                             <label className="block font-bold text-slate-200">
@@ -10627,6 +10708,9 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                             </label>
                             <select
                               value={userFormRole}
+                              disabled={Boolean(
+                                editingUser && editingUser.id === currentUser.id
+                              )}
                               onChange={(e) => {
                                 const nextRole = e.target.value as
                                   | 'ADMIN'
@@ -10640,7 +10724,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                                   setUserFormAllRks(true);
                                 }
                               }}
-                              className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-2 font-bold text-white"
+                              className="mt-1 w-full rounded border border-slate-600 bg-[#1c2536] px-3 py-2 font-bold text-white disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               <option value="ADMIN">ADMIN (Full Access)</option>
                               <option value="OPERATOR">
@@ -10658,7 +10742,14 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                             <label className="flex cursor-pointer items-center gap-2 font-bold text-white">
                               <input
                                 type="checkbox"
-                                checked={userFormActive}
+                                checked={
+                                  editingUser && editingUser.id === currentUser.id
+                                    ? true
+                                    : userFormActive
+                                }
+                                disabled={Boolean(
+                                  editingUser && editingUser.id === currentUser.id
+                                )}
                                 onChange={(e) =>
                                   setUserFormActive(e.target.checked)
                                 }

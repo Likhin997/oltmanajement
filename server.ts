@@ -2807,31 +2807,41 @@ function applyRunningConfigAndLiveTelemetryToState(params: {
     ...existingOltVlans.filter((v) => !newVlanIds.has(v.vlan_id)),
   ];
 
-  // 3. Uplink Ports
+  // 3. Uplink Ports (preserve existing IDs & optical telemetry per interface name)
   const otherUplinks = state.uplink_ports.filter((u) => u.olt_id !== oltId);
+  const prevOltUplinksByName = new Map(
+    state.uplink_ports
+      .filter((u) => u.olt_id === oltId)
+      .map((u) => [u.name.toLowerCase(), u])
+  );
   const newUplinks: UplinkPortRecord[] =
     parsed.uplinks.length > 0
-      ? parsed.uplinks.map((u, idx) => ({
-          id: oltId * 100 + idx + 1,
-          olt_id: oltId,
-          name: u.name,
-          description: '',
-          type: 'Fiber',
-          admin_state: u.adminState || 'Enabled',
-          status:
-            u.adminState === 'Disabled'
-              ? 'Down'
-              : u.name.startsWith('xgei')
-              ? '10G-FullD'
-              : '1G-FullD',
-          negotiation: u.speed,
-          mtu: 1600,
-          wavelength: u.name.startsWith('xgei') ? '1310' : '16652',
-          signal_dbm: u.name.startsWith('xgei') ? 'Tx: -4.85 / Rx: N/A' : '',
-          temp_c: u.name.startsWith('xgei') ? '41.5' : 'N/A',
-          pvid_untag: u.pvidUntag,
-          tagged_vlans: u.taggedVlans,
-        }))
+      ? parsed.uplinks.map((u, idx) => {
+          const prevUp = prevOltUplinksByName.get(u.name.toLowerCase());
+          const isXgei = u.name.toLowerCase().startsWith('xgei');
+          const isSmartgroup = u.name.toLowerCase().startsWith('smartgroup');
+          return {
+            id: prevUp?.id || oltId * 100 + idx + 1,
+            olt_id: oltId,
+            name: u.name,
+            description: u.description || prevUp?.description || '',
+            type: prevUp?.type || 'Fiber',
+            admin_state: u.adminState || prevUp?.admin_state || 'Enabled',
+            status:
+              u.adminState === 'Disabled'
+                ? 'Down'
+                : isXgei || isSmartgroup
+                ? '10G-FullD'
+                : '1G-FullD',
+            negotiation: u.speed || prevUp?.negotiation || (isXgei ? 'Forced 10G-FullD' : 'Auto'),
+            mtu: prevUp?.mtu || 1600,
+            wavelength: prevUp?.wavelength || (isXgei ? '1310' : '16652'),
+            signal_dbm: prevUp?.signal_dbm || (isXgei ? 'Tx: -4.85 / Rx: N/A' : ''),
+            temp_c: prevUp?.temp_c || (isXgei ? '41.5' : 'N/A'),
+            pvid_untag: u.pvidUntag,
+            tagged_vlans: u.taggedVlans,
+          };
+        })
       : state.uplink_ports.filter((u) => u.olt_id === oltId);
 
   // 4. Configured ONUs (Non-Destructive Merge with existing authorized ONUs in state.onus)
@@ -3300,19 +3310,22 @@ function setSessionCookie(
   rawToken: string
 ): void {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
-  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+  const https = isHttpsRequest(req);
+  const cookieAttrs = https
+    ? `; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${maxAgeSec}`
+    : `; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}${secureAttr}`
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}${cookieAttrs}`
   );
 }
 
 function clearSessionCookie(req: express.Request, res: express.Response): void {
-  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
-  res.setHeader(
-    'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureAttr}`
-  );
+  const https = isHttpsRequest(req);
+  const cookieAttrs = https
+    ? '; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0'
+    : '; HttpOnly; SameSite=Lax; Path=/; Max-Age=0';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${cookieAttrs}`);
 }
 
 interface AuthSessionRow {
@@ -3452,12 +3465,17 @@ function sanitizeUserForClient(u: AppUserRecord): AppUserRecord {
  */
 function sanitizeStateForClient(
   state: SmartOltDatabaseState,
-  role?: AppUserRecord['role']
+  role?: AppUserRecord['role'],
+  currentUserId?: number
 ): SmartOltDatabaseState {
   const isAdmin = role === 'ADMIN';
   const safeUsers = isAdmin
     ? (state.users || []).map(sanitizeUserForClient)
-    : [];
+    : typeof currentUserId === 'number'
+      ? (state.users || [])
+          .filter((u) => u.id === currentUserId)
+          .map(sanitizeUserForClient)
+      : [];
   const safeOlts = isAdmin
     ? state.olts
     : (state.olts || []).map((o) => ({
@@ -3685,8 +3703,13 @@ app.post('/api/auth/keepalive', async (req, res) => {
       return;
     }
 
+    // Only refresh cookie if request used cookie auth (never let a Bearer tab overwrite another tab's cookie)
+    const usedBearer = Boolean(
+      req.headers.authorization &&
+        req.headers.authorization.toLowerCase().startsWith('bearer ')
+    );
     const rawToken = extractSessionToken(req);
-    if (rawToken) {
+    if (rawToken && !usedBearer) {
       setSessionCookie(req, res, rawToken);
     }
 
@@ -4079,6 +4102,39 @@ app.use('/api', async (req, res, next) => {
       });
       return;
     }
+    // CSRF safeguard for cookie-authenticated state-changing requests
+    const isMutatingMethod =
+      req.method === 'POST' ||
+      req.method === 'PUT' ||
+      req.method === 'PATCH' ||
+      req.method === 'DELETE';
+    const hasBearerHeader = Boolean(
+      req.headers.authorization &&
+        req.headers.authorization.toLowerCase().startsWith('bearer ')
+    );
+    if (isMutatingMethod && !hasBearerHeader) {
+      const hasCustomHeader = Boolean(req.headers['x-requested-with']);
+      const origin = String(req.headers.origin || '');
+      const expectedHost = String(
+        req.headers['x-forwarded-host'] || req.headers.host || ''
+      ).toLowerCase();
+      let originMatchesHost = false;
+      if (origin && expectedHost) {
+        try {
+          originMatchesHost = new URL(origin).host.toLowerCase() === expectedHost;
+        } catch {
+          originMatchesHost = false;
+        }
+      }
+      if (!hasCustomHeader && !originMatchesHost) {
+        res.status(403).json({
+          ok: false,
+          error: 'Forbidden: Cross-origin request ditolak.',
+        });
+        return;
+      }
+    }
+
     (req as AuthedRequest).authUser = resolved.user;
     (req as AuthedRequest).authSession = resolved.sessionRow;
     next();
@@ -4147,19 +4203,10 @@ app.get('/api/state', async (req, res) => {
       await saveDatabaseState(state);
     }
 
-    const sanitized = sanitizeStateForClient(state, authUser?.role);
-    const finalUsers =
-      authUser?.role === 'ADMIN'
-        ? sanitized.users
-        : (state.users || [])
-            .filter((u) => u.id === authUser?.id)
-            .map(sanitizeUserForClient);
+    const sanitized = sanitizeStateForClient(state, authUser?.role, authUser?.id);
 
     res.json({
-      state: {
-        ...sanitized,
-        users: finalUsers,
-      },
+      state: sanitized,
       meta: {
         dbEngine: activeDbEngine,
         pgConnected,
@@ -4290,21 +4337,48 @@ app.post(
         nextState.users = existingUsers;
         nextState.tr069_profiles = currentDbState.tr069_profiles;
       } else if (Array.isArray(nextState.users) && nextState.users.length > 0) {
+        const currentSessionTokenHash = (req as AuthedRequest).authSession?.token_hash || '';
         nextState.users = nextState.users.map((u) => {
           const prev = existingUsers.find((eu) => eu.id === u.id);
-          if (prev && (!u.password || u.password === MASKED_SECRET)) {
-            return { ...u, password: prev.password };
+          // Prevent Admin from accidentally deactivating their own currently active account
+          const safeIsActive =
+            prev && authUser && prev.id === authUser.id ? true : Boolean(u.is_active);
+          const rawIncomingPwd = typeof u.password === 'string' ? u.password : '';
+          const trimmedPwd = rawIncomingPwd.trim();
+          const isMaskedOrEmpty =
+            !trimmedPwd ||
+            rawIncomingPwd === MASKED_SECRET ||
+            trimmedPwd === MASKED_SECRET ||
+            /^[•*]+$/.test(trimmedPwd) ||
+            rawIncomingPwd.includes('•');
+
+          if (prev && isMaskedOrEmpty) {
+            return { ...u, is_active: safeIsActive, password: prev.password };
           }
-          const finalPwd = isScryptHash(u.password)
-            ? u.password
-            : hashPasswordScrypt(u.password || crypto.randomBytes(12).toString('hex'));
-          // Cabut sesi aktif user jika password diubah oleh Admin
+          // If incoming plaintext already equals the existing hashed password, keep existing hash without revoking sessions
+          if (
+            prev &&
+            !isScryptHash(rawIncomingPwd) &&
+            timingSafePasswordEqual(rawIncomingPwd, prev.password)
+          ) {
+            return { ...u, is_active: safeIsActive, password: prev.password };
+          }
+          const finalPwd = isScryptHash(rawIncomingPwd)
+            ? rawIncomingPwd
+            : hashPasswordScrypt(rawIncomingPwd || crypto.randomBytes(12).toString('hex'));
+          // Cabut sesi aktif user jika password benar-benar diubah (pertahankan sesi Admin saat ini jika mengubah password sendiri)
           if (prev && prev.password !== finalPwd) {
-            sqliteDb
-              .prepare(`DELETE FROM auth_sessions WHERE user_id = ?`)
-              .run(prev.id);
+            if (authUser && prev.id === authUser.id && currentSessionTokenHash) {
+              sqliteDb
+                .prepare(`DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?`)
+                .run(prev.id, currentSessionTokenHash);
+            } else {
+              sqliteDb
+                .prepare(`DELETE FROM auth_sessions WHERE user_id = ?`)
+                .run(prev.id);
+            }
           }
-          return { ...u, password: finalPwd };
+          return { ...u, is_active: safeIsActive, password: finalPwd };
         });
 
         // Immediately revoke active sessions for any user that was deleted or deactivated
@@ -4478,7 +4552,7 @@ app.post(
         ok: true,
         dbEngine: activeDbEngine,
         pgConnected,
-        state: sanitizeStateForClient(nextState, authUser?.role),
+        state: sanitizeStateForClient(nextState, authUser?.role, authUser?.id),
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -5507,7 +5581,7 @@ app.post(
           error:
             telnetRes.error ||
             `Could not read configuration from OLT ${targetHost}:${targetPort}`,
-          state: sanitizeStateForClient(state, authUser?.role),
+          state: sanitizeStateForClient(state, authUser?.role, authUser?.id),
         });
         return;
       }
@@ -5542,6 +5616,34 @@ app.post(
     }
 
     const telemetryCmds: string[] = [];
+
+    // Always query authoritative per-uplink `show running-config interface <upIf>` & `show vlan port <upIf>`
+    // because global `show running-config` on ZTE C300/C320 splits uplink switchport VLAN blocks across sections
+    // or truncates before reaching the switchvlan module on large OLTs.
+    const uplinkIfSet = new Set<string>();
+    for (const u of prelimParsed.uplinks) {
+      if (/^(?:x?gei_\d+\/\d+\/\d+|smartgroup\d+)$/i.test(u.name.trim())) {
+        uplinkIfSet.add(u.name.trim());
+      }
+    }
+    for (const u of state.uplink_ports.filter((p) => p.olt_id === effectiveOltId)) {
+      if (/^(?:x?gei_\d+\/\d+\/\d+|smartgroup\d+)$/i.test(String(u.name || '').trim())) {
+        uplinkIfSet.add(u.name.trim());
+      }
+    }
+    if (
+      olt?.uplink_interface &&
+      /^(?:x?gei_\d+\/\d+\/\d+|smartgroup\d+)$/i.test(olt.uplink_interface.trim())
+    ) {
+      uplinkIfSet.add(olt.uplink_interface.trim());
+    }
+    for (const upIf of Array.from(uplinkIfSet).slice(0, 16)) {
+      telemetryCmds.push(
+        `show running-config interface ${upIf}`,
+        `show vlan port ${upIf}`
+      );
+    }
+
     for (const coords of activePortSet) {
       if (!combinedSyncOutput.includes(`show pon power onu-rx gpon-olt_${coords}`)) {
         telemetryCmds.push(`show pon power onu-rx gpon-olt_${coords}`);
@@ -5568,7 +5670,7 @@ app.post(
         password: targetPass,
         enablePassword: targetEnablePass,
         commands: telemetryCmds,
-        timeoutMs: 28000,
+        timeoutMs: 32000,
       });
       if (teleRes.reachable) {
         rawTelemetryOutput += '\n' + teleRes.output;
@@ -5613,7 +5715,7 @@ app.post(
         configuredOnus: summary.onus,
         unconfiguredOnus: summary.uncfgOnus,
       },
-      state: sanitizeStateForClient(nextState, authUser?.role),
+      state: sanitizeStateForClient(nextState, authUser?.role, authUser?.id),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: (err as Error).message });
@@ -5877,7 +5979,7 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
 
   if (oltPollInFlight.has(oltId)) {
     const state = await loadDatabaseState();
-    res.json({ ok: true, skipped: true, state: sanitizeStateForClient(state, authUser?.role) });
+    res.json({ ok: true, skipped: true, state: sanitizeStateForClient(state, authUser?.role, authUser?.id) });
     return;
   }
 
@@ -6036,7 +6138,7 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
           ok: false,
           reachable: false,
           oltStatus: 'OFFLINE',
-          state: sanitizeStateForClient(cascaded.state, authUser?.role),
+          state: sanitizeStateForClient(cascaded.state, authUser?.role, authUser?.id),
         });
       } else {
         res.json({
@@ -6629,7 +6731,7 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
       ok: true,
       reachable: true,
       timestamp: nowStr,
-      state: sanitizeStateForClient(nextState, authUser?.role),
+      state: sanitizeStateForClient(nextState, authUser?.role, authUser?.id),
       rawOutput: focusedOnu ? rawOut : undefined,
     });
   } catch (err) {
@@ -8334,7 +8436,7 @@ app.post(
       res.json({
         ok: true,
         imported: summary,
-        state: sanitizeStateForClient(nextState, authUser?.role),
+        state: sanitizeStateForClient(nextState, authUser?.role, authUser?.id),
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -8467,7 +8569,7 @@ app.post(
             error:
               telnetError ||
               `Gagal terhubung ke OLT ${olt.ip_address}:${olt.telnet_port} via Telnet`,
-            state: sanitizeStateForClient(nextState, authUser?.role),
+            state: sanitizeStateForClient(nextState, authUser?.role, authUser?.id),
           });
           return;
         }
@@ -8560,7 +8662,7 @@ app.post(
         discoveredCount: newUnconfiguredOnus.length,
         discovered,
         rawOutput,
-        state: sanitizeStateForClient(nextState, authUser?.role),
+        state: sanitizeStateForClient(nextState, authUser?.role, authUser?.id),
       });
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
