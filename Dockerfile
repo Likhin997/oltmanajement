@@ -17,8 +17,9 @@ RUN npm run build
 RUN mkdir -p /app/data
 
 ENV NODE_ENV=production
+ENV DOCKER_CONTAINER=true
 ENV PORT=3004
-ENV PG_HOST=localhost
+ENV PG_HOST=smartolt-postgres
 ENV PG_PORT=5435
 ENV PG_USER=likhin
 ENV PG_DATABASE=smartolt_db

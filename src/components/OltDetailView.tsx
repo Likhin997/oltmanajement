@@ -2198,6 +2198,86 @@ ${oltVlans
                   </tr>
                 </tbody>
               </table>
+
+              <div className="mt-5 rounded-lg border border-emerald-500/30 bg-[#081526] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                      Anti-Shodan Port Hardening — OLT Telnet/SNMP &amp; Server Firewall
+                    </h4>
+                    <p className="mt-0.5 text-xs text-slate-300">
+                      Terapkan ACL di OLT ZTE &amp; Firewall MikroTik/Router agar port Telnet ({olt.telnet_port || 23}), SNMP ({olt.snmp_port || 161}), Web (3004), dan DB (5435) tidak pernah terdeteksi oleh Shodan/Censys dari internet publik.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const zteAclScript = [
+                        `! === 1. ZTE OLT (${olt.name}) — Kunci Telnet & SNMP HANYA untuk IP Server/VPN NOC ===`,
+                        `configure terminal`,
+                        `acl standard number 10`,
+                        `  rule 5 permit 10.8.0.0 0.0.0.255`,
+                        `  rule 10 permit 192.168.0.0 0.0.255.255`,
+                        `  rule 99 deny any`,
+                        `exit`,
+                        `line telnet access-class 10 in`,
+                        `snmp-server view iso 1.3.6.1 included`,
+                        `snmp-server community ${olt.snmp_read_community && !olt.snmp_read_community.includes('•') ? olt.snmp_read_community : '<SNMP_RO_COMMUNITY>'} view iso ro 10`,
+                        `snmp-server community ${olt.snmp_write_community && !olt.snmp_write_community.includes('•') ? olt.snmp_write_community : '<SNMP_RW_COMMUNITY>'} view iso rw 10`,
+                        `end`,
+                        `write`,
+                        ``,
+                        `# === 2. MIKROTIK ROUTER — Drop scanner publik ke Port OLT (${olt.ip_address}:${olt.telnet_port || 23}) ===`,
+                        `/ip firewall address-list add list=NOC_ALLOWED address=10.8.0.0/24 comment="VPN NOC"`,
+                        `/ip firewall filter add chain=forward dst-address=${olt.ip_address} protocol=tcp dst-port=${olt.telnet_port || 23},22,23,80,443 src-address-list=!NOC_ALLOWED action=drop comment="Anti-Shodan Drop OLT TCP"`,
+                        `/ip firewall filter add chain=forward dst-address=${olt.ip_address} protocol=udp dst-port=${olt.snmp_port || 161} src-address-list=!NOC_ALLOWED action=drop comment="Anti-Shodan Drop OLT SNMP"`,
+                        ``,
+                        `# === 3. VPS / SERVER DOCKER — Tutup Port Langsung (akses lewat VPN / Cloudflare Tunnel / Nginx HTTPS) ===`,
+                        `ufw default deny incoming`,
+                        `ufw allow 443/tcp`,
+                        `ufw deny 3004/tcp`,
+                        `ufw deny 5435/tcp`,
+                        `ufw enable`,
+                      ].join('\n');
+                      navigator.clipboard?.writeText(zteAclScript);
+                      setLastCliBanner({
+                        title: `Copied Anti-Shodan OLT & Firewall Hardening Script (${olt.name})`,
+                        cli: zteAclScript,
+                      });
+                    }}
+                    className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-500"
+                  >
+                    Copy Script Anti-Shodan (ZTE + MikroTik + UFW)
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="rounded border border-[#1e3a5f] bg-[#0c1c30] p-3">
+                    <div className="text-[11px] font-bold text-sky-300">
+                      1. ZTE OLT VTY/SNMP ACL (`{olt.ip_address}:{olt.telnet_port || 23}`)
+                    </div>
+                    <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-[11px] text-slate-300">
+{`configure terminal
+acl standard number 10
+  rule 5 permit <IP_SERVER_OR_VPN_NOC> 0.0.0.0
+  rule 99 deny any
+exit
+line telnet access-class 10 in
+end
+write`}
+                    </pre>
+                  </div>
+                  <div className="rounded border border-[#1e3a5f] bg-[#0c1c30] p-3">
+                    <div className="text-[11px] font-bold text-amber-300">
+                      2. MikroTik Firewall Drop Public Scanners
+                    </div>
+                    <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-[11px] text-slate-300">
+{`/ip firewall address-list add list=NOC_ALLOWED address=<IP_SERVER_NOC>
+/ip firewall filter add chain=forward dst-address=${olt.ip_address} protocol=tcp dst-port=${olt.telnet_port || 23},22,23,80,443 src-address-list=!NOC_ALLOWED action=drop comment="Anti-Shodan OLT"
+/ip firewall filter add chain=forward dst-address=${olt.ip_address} protocol=udp dst-port=${olt.snmp_port || 161} src-address-list=!NOC_ALLOWED action=drop comment="Anti-Shodan SNMP"`}
+                    </pre>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 

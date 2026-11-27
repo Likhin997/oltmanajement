@@ -47,21 +47,128 @@ dotenv.config();
 const { Pool } = pg;
 const app = express();
 
-// Nonaktifkan header X-Powered-By agar fingerprint framework tidak terekspos
+// Nonaktifkan header X-Powered-By & ETag agar fingerprint framework tidak terekspos ke scanner (Shodan/Censys)
 app.disable('x-powered-by');
+app.set('etag', false);
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '25mb' }));
 
-// Pasang HTTP Security Headers di semua response tanpa memblokir iframe preview
+// Anti-Shodan / Anti-Censys / Network Stealth Helpers
+const ALLOWED_CLIENT_IPS = String(process.env.ALLOWED_CLIENT_IPS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const ALLOWED_HOSTNAMES = String(process.env.ALLOWED_HOSTNAMES || '')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const STEALTH_BLOCK_SCANNERS =
+  String(process.env.STEALTH_BLOCK_SCANNERS ?? 'true').toLowerCase() !== 'false';
+
+const SCANNER_UA_REGEX =
+  /(shodan|censys|masscan|zgrab|nmap|nuclei|nikto|sqlmap|zmeu|binaryedge|internetmeasurement|leakix|zoomeye|fofa|expanse|palo\s*alto|netcraft|shadowserver|onyphe|driftnet)/i;
+const SCANNER_PROBE_PATH_REGEX =
+  /^\/(?:\.env|\.git|\.svn|\.hg|\.ds_store|wp-login\.php|wp-admin|wp-content|xmlrpc\.php|phpmyadmin|pma|adminer|actuator|server-status|server-info|cgi-bin|boaform|hnap1|sdk\/weblanguage|solr|jmx-console|manager\/html|vendor\/phpunit|config\.php|backup\.sql|dump\.sql)(?:\/|$)/i;
+
+function normalizeClientIp(raw: string): string {
+  const first = String(raw || '').split(',')[0].trim();
+  if (!first) return '';
+  const withoutIpv6Prefix = first.replace(/^::ffff:/i, '');
+  // Strip IPv4 :port if present
+  if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(withoutIpv6Prefix)) {
+    return withoutIpv6Prefix.split(':')[0];
+  }
+  return withoutIpv6Prefix.toLowerCase();
+}
+
+function ipv4ToUint32(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    num = (num << 8) | octet;
+  }
+  return num >>> 0;
+}
+
+function isClientIpAllowed(rawIp: string, allowlist: string[]): boolean {
+  if (allowlist.length === 0) return true;
+  const ip = normalizeClientIp(rawIp);
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  const ipInt = ipv4ToUint32(ip);
+  for (const entry of allowlist) {
+    const clean = entry.toLowerCase();
+    if (clean === ip) return true;
+    if (clean.includes('/') && ipInt !== null) {
+      const [baseIp, bitsRaw] = clean.split('/');
+      const bits = Number(bitsRaw);
+      const baseInt = ipv4ToUint32(baseIp);
+      if (baseInt !== null && Number.isInteger(bits) && bits >= 0 && bits <= 32) {
+        const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+        if ((ipInt & mask) === (baseInt & mask)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Pasang HTTP Security & Anti-Indexing Headers + Stealth Scanner Blocking di semua response
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
   if (req.path.startsWith('/api')) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
   }
+
+  // 1. Optional IP / CIDR Allowlist (ketika ALLOWED_CLIENT_IPS dikonfigurasi di .env)
+  if (ALLOWED_CLIENT_IPS.length > 0) {
+    const clientIp =
+      String(req.headers['cf-connecting-ip'] || req.headers['x-real-ip'] || req.ip || req.socket.remoteAddress || '');
+    if (!isClientIpAllowed(clientIp, ALLOWED_CLIENT_IPS)) {
+      res.status(404).end();
+      return;
+    }
+  }
+
+  // 2. Optional Hostname Lock (tolak scan langsung ke IP publik bila ALLOWED_HOSTNAMES diset)
+  if (ALLOWED_HOSTNAMES.length > 0) {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const hostOnly = rawHost.startsWith('[')
+      ? rawHost.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1')
+      : rawHost.split(':')[0];
+    const isLocalHost = hostOnly === 'localhost' || hostOnly === '127.0.0.1';
+    if (!isLocalHost && !ALLOWED_HOSTNAMES.includes(hostOnly)) {
+      res.status(404).end();
+      return;
+    }
+  }
+
+  // 3. Blokir bot scanner publik (Shodan, Censys, Masscan, ZGrab, dll.) & probe path umum tanpa banner/HTML
+  if (STEALTH_BLOCK_SCANNERS) {
+    const ua = String(req.headers['user-agent'] || '');
+    if (SCANNER_UA_REGEX.test(ua) || SCANNER_PROBE_PATH_REGEX.test(req.path)) {
+      res.status(404).end();
+      return;
+    }
+  }
+
   next();
+});
+
+// Blokir semua crawler/indexer melalui robots.txt
+app.get('/robots.txt', (_req, res) => {
+  res.type('text/plain').send('User-agent: *\nDisallow: /\n');
 });
 
 // Password bootstrap admin disimpan HANYA di server (tidak pernah dibundle ke frontend JS)
@@ -4205,20 +4312,26 @@ app.get('/api/state', async (req, res) => {
 
     const sanitized = sanitizeStateForClient(state, authUser?.role, authUser?.id);
 
+    const isAdminUser = authUser?.role === 'ADMIN';
     res.json({
       state: sanitized,
-      meta: {
-        dbEngine: activeDbEngine,
-        pgConnected,
-        pgConfig: {
-          host: currentPgConfig.host,
-          port: currentPgConfig.port,
-          user: currentPgConfig.user,
-          database: currentPgConfig.database,
-        },
-        pgLastError,
-        dockerPort: Number(process.env.PORT) || 3004,
-      },
+      meta: isAdminUser
+        ? {
+            dbEngine: activeDbEngine,
+            pgConnected,
+            pgConfig: {
+              host: currentPgConfig.host,
+              port: currentPgConfig.port,
+              user: currentPgConfig.user,
+              database: currentPgConfig.database,
+            },
+            pgLastError,
+            dockerPort: Number(process.env.PORT) || 3004,
+          }
+        : {
+            dbEngine: pgConnected ? 'PostgreSQL' : 'SQLite',
+            pgConnected,
+          },
     });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -8691,9 +8804,13 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const bindHost =
+    process.env.BIND_HOST?.trim() ||
+    (isProd && process.env.DOCKER_CONTAINER !== 'true' ? '127.0.0.1' : '0.0.0.0');
+
+  app.listen(port, bindHost, () => {
     console.log(
-      `[JETCYBERNET SmartOLT Server] Running on http://0.0.0.0:${port} | Target DB: ${currentPgConfig.user}@${currentPgConfig.host}:${currentPgConfig.port}/${currentPgConfig.database}`
+      `[SmartOLT Server] Listening on http://${bindHost}:${port} | Anti-Scanner: ${STEALTH_BLOCK_SCANNERS ? 'ON' : 'OFF'} | IP Allowlist: ${ALLOWED_CLIENT_IPS.length > 0 ? ALLOWED_CLIENT_IPS.length + ' rules' : 'disabled'}`
     );
     void initPostgresConnection(currentPgConfig);
   });
