@@ -13,7 +13,7 @@ services:
     restart: unless-stopped
     environment:
       - POSTGRES_USER=${PG_USER:-likhin}
-      - POSTGRES_PASSWORD=${PG_PASSWORD:?Set PG_PASSWORD in .env}
+      - POSTGRES_PASSWORD=${PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
       - POSTGRES_DB=${PG_DATABASE:-smartolt_db}
       - PGPORT=5435
     # HANYA bind ke loopback 127.0.0.1 agar port 5435 tidak pernah terbuka ke publik/Shodan
@@ -54,7 +54,7 @@ services:
       - PG_HOST=smartolt-postgres
       - PG_PORT=5435
       - PG_USER=${PG_USER:-likhin}
-      - PG_PASSWORD=${PG_PASSWORD:?Set PG_PASSWORD in .env}
+      - PG_PASSWORD=${PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
       - PG_DATABASE=${PG_DATABASE:-smartolt_db}
       - SQLITE_PATH=/app/data/smartolt_live.sqlite
       - ALLOWED_CLIENT_IPS=${ALLOWED_CLIENT_IPS:-}
