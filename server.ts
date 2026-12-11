@@ -938,6 +938,214 @@ function mergeCollectionById<T extends { id: number }>(
   return Array.from(map.values());
 }
 
+const INVALID_ONU_TYPE_TOKENS = new Set([
+  'ENABLE',
+  'DISABLE',
+  'ENABLED',
+  'DISABLED',
+  'WORKING',
+  'OFFLINE',
+  'DYINGGASP',
+  'LOS',
+  'LOGGING',
+  'SYNCMIB',
+  'READY',
+  'INITIAL',
+  'UNKNOWN',
+]);
+
+function normalizeOnuTypeValue(rawType: string | null | undefined): string {
+  const clean = String(rawType || '').trim();
+  if (!clean || INVALID_ONU_TYPE_TOKENS.has(clean.toUpperCase())) return 'ALL';
+  return clean;
+}
+
+function buildDeterministicOnuId(
+  oltId: number,
+  board: number,
+  port: number,
+  onuIndex: number
+): number {
+  return oltId * 10000000 + board * 100000 + port * 1000 + onuIndex;
+}
+
+/**
+ * Deduplicate authorized & unconfigured ONUs, clean invalid onu_type tokens (e.g. "ENABLE"),
+ * and guarantee strictly unique numeric IDs so React never keeps orphaned ghost rows and
+ * PostgreSQL relational mirror never hits duplicate primary key errors.
+ */
+function deduplicateAndNormalizeOnus(onus: OnuRecord[] | undefined): {
+  onus: OnuRecord[];
+  changed: boolean;
+} {
+  if (!Array.isArray(onus)) return { onus: [], changed: false };
+  let changed = false;
+
+  const isRealName = (n: string | null | undefined): boolean =>
+    Boolean(n && n.trim() && !n.trim().startsWith('ONU-'));
+  const isRealSn = (sn: string | null | undefined): boolean =>
+    Boolean(sn && sn.trim() && !sn.trim().toUpperCase().startsWith('ONU-'));
+  const isRealAddr = (a: string | null | undefined): boolean =>
+    Boolean(a && a.trim() && a.trim().toLowerCase() !== 'none');
+
+  const scoreAuthOnu = (u: OnuRecord): number => {
+    let s = 0;
+    if (u.zone_id) s += 8;
+    if (u.odb_id) s += 8;
+    if (u.sector_id) s += 4;
+    if (isRealName(u.customer_name)) s += 5;
+    if (isRealAddr(u.address)) s += 3;
+    if (u.phase_state === 'working') s += 4;
+    if (u.onu_rx_dbm !== null && u.onu_rx_dbm !== undefined) s += 3;
+    if (u.config_method === 'TR069') s += 2;
+    if (normalizeOnuTypeValue(u.onu_type) !== 'ALL') s += 2;
+    if (u.onu_index !== null && u.onu_index !== undefined) s += 2;
+    return s;
+  };
+
+  const mergeAuthPair = (a: OnuRecord, b: OnuRecord): OnuRecord => {
+    const [primary, secondary] = scoreAuthOnu(b) > scoreAuthOnu(a) ? [b, a] : [a, b];
+    const normPrimaryType = normalizeOnuTypeValue(primary.onu_type);
+    const normSecondaryType = normalizeOnuTypeValue(secondary.onu_type);
+    const bestType =
+      normPrimaryType !== 'ALL' ? normPrimaryType : normSecondaryType;
+
+    return {
+      ...secondary,
+      ...primary,
+      onu_type: bestType,
+      serial_number: isRealSn(primary.serial_number)
+        ? primary.serial_number
+        : secondary.serial_number,
+      customer_name: isRealName(primary.customer_name)
+        ? primary.customer_name
+        : isRealName(secondary.customer_name)
+        ? secondary.customer_name
+        : primary.customer_name,
+      address: isRealAddr(primary.address)
+        ? primary.address
+        : isRealAddr(secondary.address)
+        ? secondary.address
+        : primary.address,
+      zone_id: primary.zone_id ?? secondary.zone_id ?? null,
+      sector_id: primary.sector_id ?? secondary.sector_id ?? null,
+      odb_id: primary.odb_id ?? secondary.odb_id ?? null,
+      odb_port: primary.odb_port ?? secondary.odb_port ?? null,
+      onu_index: primary.onu_index ?? secondary.onu_index ?? null,
+      onu_rx_dbm: primary.onu_rx_dbm ?? secondary.onu_rx_dbm ?? null,
+      onu_tx_dbm: primary.onu_tx_dbm ?? secondary.onu_tx_dbm ?? null,
+      olt_rx_dbm: primary.olt_rx_dbm ?? secondary.olt_rx_dbm ?? null,
+      ip_address:
+        primary.ip_address && primary.ip_address !== '0.0.0.0'
+          ? primary.ip_address
+          : secondary.ip_address || null,
+      pppoe_username:
+        primary.pppoe_username && !primary.pppoe_username.startsWith('ONU-')
+          ? primary.pppoe_username
+          : secondary.pppoe_username || primary.pppoe_username,
+      pppoe_password: primary.pppoe_password || secondary.pppoe_password,
+      attached_vlan_ids:
+        primary.attached_vlan_ids && primary.attached_vlan_ids.length > 0
+          ? primary.attached_vlan_ids
+          : secondary.attached_vlan_ids,
+    };
+  };
+
+  const authList: OnuRecord[] = [];
+  const authIdxByCoord = new Map<string, number>();
+  const authIdxBySn = new Map<string, number>();
+  const rawUncfgList: OnuRecord[] = [];
+
+  for (const raw of onus) {
+    if (!raw || typeof raw !== 'object') {
+      changed = true;
+      continue;
+    }
+    const cleanType = normalizeOnuTypeValue(raw.onu_type);
+    const u: OnuRecord =
+      cleanType !== raw.onu_type ? ((changed = true), { ...raw, onu_type: cleanType }) : raw;
+
+    if (!u.is_authorized) {
+      rawUncfgList.push(u);
+      continue;
+    }
+
+    const coordKey =
+      u.onu_index !== null && u.onu_index !== undefined
+        ? `${u.olt_id}:${u.board}:${u.port}:${u.onu_index}`
+        : null;
+    const snKey = isRealSn(u.serial_number)
+      ? `${u.olt_id}:${u.serial_number.trim().toUpperCase()}`
+      : null;
+
+    let existingIdx: number | undefined;
+    if (coordKey && authIdxByCoord.has(coordKey)) {
+      existingIdx = authIdxByCoord.get(coordKey);
+    } else if (snKey && authIdxBySn.has(snKey)) {
+      existingIdx = authIdxBySn.get(snKey);
+    }
+
+    if (existingIdx !== undefined) {
+      changed = true;
+      const merged = mergeAuthPair(authList[existingIdx], u);
+      authList[existingIdx] = merged;
+      if (merged.onu_index !== null && merged.onu_index !== undefined) {
+        authIdxByCoord.set(
+          `${merged.olt_id}:${merged.board}:${merged.port}:${merged.onu_index}`,
+          existingIdx
+        );
+      }
+      if (isRealSn(merged.serial_number)) {
+        authIdxBySn.set(
+          `${merged.olt_id}:${merged.serial_number.trim().toUpperCase()}`,
+          existingIdx
+        );
+      }
+    } else {
+      const idx = authList.length;
+      authList.push(u);
+      if (coordKey) authIdxByCoord.set(coordKey, idx);
+      if (snKey) authIdxBySn.set(snKey, idx);
+    }
+  }
+
+  // Deduplicate unconfigured ONUs and drop any already authorized on the same OLT
+  const uncfgList: OnuRecord[] = [];
+  const seenUncfgSn = new Set<string>();
+  for (const u of rawUncfgList) {
+    const snKey = `${u.olt_id}:${String(u.serial_number || '').trim().toUpperCase()}`;
+    if (authIdxBySn.has(snKey) || seenUncfgSn.has(snKey)) {
+      changed = true;
+      continue;
+    }
+    seenUncfgSn.add(snKey);
+    uncfgList.push(u);
+  }
+
+  // Guarantee strictly unique numeric IDs across all ONUs
+  const combined = [...authList, ...uncfgList];
+  const usedIds = new Set<number>();
+  const finalOnus: OnuRecord[] = combined.map((u, idx) => {
+    const rawId = Number(u.id);
+    if (Number.isSafeInteger(rawId) && rawId > 0 && !usedIds.has(rawId)) {
+      usedIds.add(rawId);
+      return u;
+    }
+    changed = true;
+    let candidate =
+      u.is_authorized && u.onu_index !== null && u.onu_index !== undefined
+        ? buildDeterministicOnuId(u.olt_id || 1, u.board || 1, u.port || 1, u.onu_index)
+        : Date.now() + idx * 17 + 1;
+    while (usedIds.has(candidate)) {
+      candidate += 1;
+    }
+    usedIds.add(candidate);
+    return { ...u, id: candidate };
+  });
+
+  return { onus: finalOnus, changed };
+}
+
 async function loadDatabaseState(): Promise<SmartOltDatabaseState> {
   if (latestMemoryState) {
     return JSON.parse(JSON.stringify(latestMemoryState)) as SmartOltDatabaseState;
@@ -1019,7 +1227,12 @@ async function loadDatabaseState(): Promise<SmartOltDatabaseState> {
           }
         }
       }
+      const dedupedPg = deduplicateAndNormalizeOnus(parsed.onus);
+      parsed.onus = dedupedPg.onus;
       latestMemoryState = JSON.parse(JSON.stringify(parsed)) as SmartOltDatabaseState;
+      if (dedupedPg.changed) {
+        void saveDatabaseState(parsed);
+      }
       return parsed;
     }
     if (sqliteState) {
@@ -1066,7 +1279,12 @@ async function loadDatabaseState(): Promise<SmartOltDatabaseState> {
         // ignore seed parse error
       }
     }
+    const dedupedSqlite = deduplicateAndNormalizeOnus(sqliteState.onus);
+    sqliteState.onus = dedupedSqlite.onus;
     latestMemoryState = JSON.parse(JSON.stringify(sqliteState)) as SmartOltDatabaseState;
+    if (dedupedSqlite.changed) {
+      void saveDatabaseState(sqliteState);
+    }
     return sqliteState;
   }
 
@@ -1097,6 +1315,9 @@ return bootstrappedDefault;
 
 async function saveDatabaseState(state: SmartOltDatabaseState): Promise<void> {
   const cleanCopy = JSON.parse(JSON.stringify(state)) as SmartOltDatabaseState;
+  if (Array.isArray(cleanCopy.onus)) {
+    cleanCopy.onus = deduplicateAndNormalizeOnus(cleanCopy.onus).onus;
+  }
   latestMemoryState = cleanCopy;
   const payload = JSON.stringify(cleanCopy);
   const now = new Date().toISOString();
@@ -2953,6 +3174,7 @@ function applyRunningConfigAndLiveTelemetryToState(params: {
 
   // 4. Configured ONUs (Non-Destructive Merge with existing authorized ONUs in state.onus)
   const otherOnus = state.onus.filter((o) => o.olt_id !== oltId);
+  const claimedPrevIds = new Set<number>();
   const parsedConfiguredOnus: OnuRecord[] = parsed.onus.map((o) => {
     const matchedVlan = newVlans.find((v) => v.vlan_id === o.vlanId);
     const fullIfKey = `gpon-onu_1/${o.board}/${o.port}:${o.onuIndex}`.toLowerCase();
@@ -2960,13 +3182,26 @@ function applyRunningConfigAndLiveTelemetryToState(params: {
     const bi = baseinfoMap.get(coordKey);
     const det = multiDetailsMap.get(fullIfKey);
 
-    const prevOnu = state.onus.find(
-      (u) =>
-        u.olt_id === oltId &&
-        ((u.board === o.board && u.port === o.port && u.onu_index === o.onuIndex) ||
-          (!o.serialNumber.startsWith('ONU-') &&
-            u.serial_number.toUpperCase() === o.serialNumber.toUpperCase()))
-    );
+    const prevOnu =
+      state.onus.find(
+        (u) =>
+          u.olt_id === oltId &&
+          u.board === o.board &&
+          u.port === o.port &&
+          u.onu_index === o.onuIndex
+      ) ||
+      (!o.serialNumber.startsWith('ONU-')
+        ? state.onus.find(
+            (u) =>
+              u.olt_id === oltId &&
+              u.serial_number.toUpperCase() === o.serialNumber.toUpperCase()
+          )
+        : undefined);
+    const assignedId =
+      prevOnu?.id && !claimedPrevIds.has(prevOnu.id)
+        ? prevOnu.id
+        : buildDeterministicOnuId(oltId, o.board, o.port, o.onuIndex);
+    claimedPrevIds.add(assignedId);
     const liveState = stateByIf.get(fullIfKey);
     const phaseState = liveState
       ? liveState.phaseState
@@ -3017,15 +3252,24 @@ function applyRunningConfigAndLiveTelemetryToState(params: {
         ? prevOnu?.address || ''
         : o.description;
 
+    const cleanCfgType = normalizeOnuTypeValue(o.onuType);
+    const cleanBiType = normalizeOnuTypeValue(bi?.onuType);
+    const cleanPrevType = normalizeOnuTypeValue(prevOnu?.onu_type);
+
     return {
-      id: prevOnu?.id || oltId * 100000 + o.board * 10000 + o.port * 1000 + o.onuIndex,
+      id: assignedId,
       olt_id: oltId,
       pon_port_id: oltId * 100 + o.port,
       board: o.board,
       port: o.port,
       onu_index: o.onuIndex,
       serial_number: bestSerial,
-      onu_type: o.onuType !== 'ALL' ? o.onuType : bi?.onuType || prevOnu?.onu_type || 'ALL',
+      onu_type:
+        cleanCfgType !== 'ALL'
+          ? cleanCfgType
+          : cleanBiType !== 'ALL'
+          ? cleanBiType
+          : cleanPrevType,
       is_authorized: true,
       customer_name: bestCustomerName,
       address: preservedAddress,
@@ -6544,15 +6788,20 @@ app.post('/api/olts/:id/poll-realtime', async (req, res) => {
         (v) => v.olt_id === olt.id && v.vlan_id === (cfgOnu?.vlanId || 101)
       );
 
+      const resolvedType =
+        normalizeOnuTypeValue(cfgOnu?.onuType) !== 'ALL'
+          ? normalizeOnuTypeValue(cfgOnu?.onuType)
+          : normalizeOnuTypeValue(biOnu?.onuType);
+
       updatedOnus.push({
-        id: olt.id * 100000 + board * 10000 + port * 1000 + onuIndex,
+        id: buildDeterministicOnuId(olt.id, board, port, onuIndex),
         olt_id: olt.id,
         pon_port_id: olt.id * 100 + port,
         board,
         port,
         onu_index: onuIndex,
         serial_number: resolvedSn,
-        onu_type: cfgOnu?.onuType || biOnu?.onuType || 'ALL',
+        onu_type: resolvedType,
         is_authorized: true,
         customer_name: resolvedName,
         address:

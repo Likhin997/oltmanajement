@@ -2840,7 +2840,34 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
     if (parentOlt && parentOlt.status === 'OFFLINE') return false;
     return true;
   });
-  const configuredOnus = visibleOnus.filter((o) => o.is_authorized);
+  const configuredOnus = (() => {
+    const rawAuth = visibleOnus.filter((o) => o.is_authorized);
+    const seenCoords = new Set<string>();
+    const seenSns = new Set<string>();
+    const seenIds = new Set<number>();
+    const deduped: OnuRecord[] = [];
+    for (const o of rawAuth) {
+      const coordKey =
+        o.onu_index !== null && o.onu_index !== undefined
+          ? `${o.olt_id}:${o.board}:${o.port}:${o.onu_index}`
+          : null;
+      const snUpper = String(o.serial_number || '').trim().toUpperCase();
+      const snKey =
+        snUpper && !snUpper.startsWith('ONU-') ? `${o.olt_id}:${snUpper}` : null;
+      if (
+        (coordKey && seenCoords.has(coordKey)) ||
+        (snKey && seenSns.has(snKey)) ||
+        seenIds.has(o.id)
+      ) {
+        continue;
+      }
+      if (coordKey) seenCoords.add(coordKey);
+      if (snKey) seenSns.add(snKey);
+      seenIds.add(o.id);
+      deduped.push(o);
+    }
+    return deduped;
+  })();
   const onlineOnus = configuredOnus.filter((o) => o.phase_state === 'working');
   const losOnus = configuredOnus.filter((o) => o.phase_state === 'LOS');
   const pwrFailOnus = configuredOnus.filter((o) => o.phase_state === 'DyingGasp');
@@ -6728,7 +6755,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
 
             {/* Mobile Card List for Configured ONUs (md:hidden) */}
             <div className="grid grid-cols-1 gap-2.5 md:hidden">
-              {paginatedConfiguredOnus.map((o) => {
+              {paginatedConfiguredOnus.map((o, idx) => {
                 const z = db.zones.find((item) => item.id === o.zone_id);
                 const sp = db.odbs.find((item) => item.id === o.odb_id);
                 const vl = db.vlans.find((item) => item.id === o.vlan_id);
@@ -6740,7 +6767,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
 
                 return (
                   <div
-                    key={o.id}
+                    key={`m-${o.id}-${o.olt_id}-${o.board}-${o.port}-${o.onu_index ?? idx}`}
                     onClick={() => {
                       setSelectedOnuId(o.id);
                       setActiveView('ONU_DETAIL');
@@ -6869,7 +6896,7 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {paginatedConfiguredOnus.map((o) => {
+                  {paginatedConfiguredOnus.map((o, idx) => {
                     const z = db.zones.find((item) => item.id === o.zone_id);
                     const sec = (db.sectors || []).find(
                       (item) => item.id === o.sector_id
@@ -6877,7 +6904,10 @@ down    Tx :11.026(dbm)       Rx :-23.190(dbm)      34.216(db)`
                     const sp = db.odbs.find((item) => item.id === o.odb_id);
                     const vl = db.vlans.find((item) => item.id === o.vlan_id);
                     return (
-                      <tr key={o.id} className="hover:bg-slate-800/40">
+                      <tr
+                        key={`d-${o.id}-${o.olt_id}-${o.board}-${o.port}-${o.onu_index ?? idx}`}
+                        className="hover:bg-slate-800/40"
+                      >
                         <td className="px-3 py-2.5">
                           <button
                             type="button"

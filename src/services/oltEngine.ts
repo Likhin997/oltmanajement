@@ -395,13 +395,31 @@ export function parseZteOnuBaseinfoOutput(rawOutput: string): Map<string, OnuBas
   const cleaned = cleanZteCliText(rawOutput);
   const lines = cleaned.split(/[\r\n]+/);
   const baseinfoRegex =
-    /(?:gpon-onu_)?(\d+)\/(\d+)\/(\d+):(\d+)\s+([A-Za-z0-9\-_.]+)\s+(?:sn|mac|pw|loid|\S+)\s+(?:SN:)?([A-Z0-9]{8,16})/i;
+    /(?:gpon-onu_)?(\d+)\/(\d+)\/(\d+):(\d+)\s+([A-Za-z0-9\-_.]+)\s+(?:sn|mac|pw|loid|sn-pw|hybrid|hybird)\s+(?:SN:)?([A-Z0-9]{8,16})/i;
+  const invalidTokens = new Set([
+    'ENABLE',
+    'DISABLE',
+    'ENABLED',
+    'DISABLED',
+    'WORKING',
+    'OFFLINE',
+    'DYINGGASP',
+    'LOS',
+    'LOGGING',
+    'SYNCMIB',
+    'READY',
+    'INITIAL',
+    'UNKNOWN',
+  ]);
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line || line.startsWith('---') || /^onuindex/i.test(line)) continue;
     const m = line.match(baseinfoRegex);
     if (!m) continue;
+    const onuType = m[5].trim().toUpperCase();
+    const serialNumber = m[6].trim().toUpperCase();
+    if (invalidTokens.has(onuType) || invalidTokens.has(serialNumber)) continue;
     const board = parseInt(m[2], 10);
     const port = parseInt(m[3], 10);
     const onuIndex = parseInt(m[4], 10);
@@ -410,8 +428,8 @@ export function parseZteOnuBaseinfoOutput(rawOutput: string): Map<string, OnuBas
       board,
       port,
       onuIndex,
-      onuType: m[5].trim().toUpperCase(),
-      serialNumber: m[6].trim().toUpperCase(),
+      onuType,
+      serialNumber,
     });
   }
   return map;
